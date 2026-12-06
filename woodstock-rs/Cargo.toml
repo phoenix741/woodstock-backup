@@ -48,7 +48,7 @@ percent-encoding = "^2.3"
 prost = "^0.14"
 rand = { workspace = true }
 redis = { workspace = true, features = ["aio", "tokio-comp"] }
-rsa = "^0.9"
+rsa = "^0.10"
 serde = { workspace = true }
 serde_json = { workspace = true }
 serde_path_serializer = "^1.0"
