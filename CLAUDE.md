@@ -131,3 +131,17 @@ Key rules:
 - `tracing` exclusively for logging — no `println!`/`eprintln!`.
 - Async/await everywhere, `tokio` runtime.
 - `Arc<ApiServerState>` (or equivalent) injected into Axum handlers.
+
+## Agent skills
+
+### Issue tracker
+
+Issues and specs live in Gitea (`ShadowareOrg/woodstock-backup` on gogs.shadoware.org), accessed through the `mcp__gitea__*` tools. See `docs/agents/issue-tracker.md`.
+
+### Triage labels
+
+The five default triage labels, each named after its role. See `docs/agents/triage-labels.md`.
+
+### Domain docs
+
+Single-context: one `GLOSSARY.md` and `docs/adr/` at the repo root. See `docs/agents/domain.md`.
