@@ -1,4 +1,5 @@
-import type { BackupStatusDto, HostAvailibilityState } from '@/generated/graphql';
+import type { BackupStatusLike } from '@/utils/backup-status';
+import type { HostAvailibilityState } from '@/generated/graphql';
 import { computed } from 'vue';
 import vuetify from '../../plugins/vuetify';
 import {
@@ -18,7 +19,7 @@ import {
 
 export const BackupStatusDisabled = 'Disabled';
 export const BackupStatusIdle = 'Idle';
-export type DeviceBackupStatus = BackupStatusDto | typeof BackupStatusDisabled | typeof BackupStatusIdle;
+export type DeviceBackupStatus = BackupStatusLike | typeof BackupStatusDisabled | typeof BackupStatusIdle;
 
 // Get Vuetify themes (light and dark)
 const vuetifyThemes = vuetify.theme.themes.value;
@@ -61,7 +62,7 @@ export function getStateKey(state: DeviceBackupStatus): string {
 
 /**
  * Get human-readable text for a device state (for display in chips)
- * Handles both special statuses (Disabled, Idle) and BackupStatusDto
+ * Handles both special statuses (Disabled, Idle) and backup statuses
  */
 export function getStateText(state: DeviceBackupStatus): string {
   if (state === BackupStatusDisabled) {

@@ -19,6 +19,9 @@ const config: CodegenConfig = {
       ],
       config: {
         useTypeImports: true,
+        // The application uses the enums as values and narrows unions on `__typename`.
+        enumType: 'native',
+        skipTypename: false,
         scalars: {
           BigInt: 'bigint',
           DateTime: 'Date',

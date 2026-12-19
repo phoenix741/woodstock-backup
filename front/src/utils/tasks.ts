@@ -59,16 +59,17 @@ export function useTasks(
       if (!subscriptionData.data?.jobUpdated) return previousResult;
       if (!previousResult) return previousResult;
 
+      const updated = useFragment(JobFragmentDoc, subscriptionData.data.jobUpdated);
       const updatedQueue = previousResult.queue ? [...previousResult.queue] : [];
 
       const index = updatedQueue.findIndex((task) => {
         if (!task) return false;
-        return task.jobId === subscriptionData.data.jobUpdated.jobId;
+        return useFragment(JobFragmentDoc, task).jobId === updated.jobId;
       });
 
       // Capture the filter at execution time (not at creation time)
       const currentFilter = taskFilter.value;
-      const jobState = subscriptionData.data.jobUpdated.status;
+      const jobState = updated.status;
 
       if (!currentFilter || currentFilter.includes(jobState || '') || currentFilter.length === 0) {
         if (index < 0) {
