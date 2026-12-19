@@ -76,7 +76,7 @@ reflink-copy = "0.1.34"
 rayon = { version = "1.12" }
 libc = "0.2"
 sysinfo = { workspace = true }
-cron = "0.15.0"
+cron = "0.17.0"
 tar = { workspace = true }
 mdns-sd = { workspace = true, optional = true }
 
