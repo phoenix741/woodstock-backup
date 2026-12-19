@@ -1,11 +1,22 @@
 //! Self-update logic for the Woodstock client daemon.
 
 use eyre::Result;
-use self_update::cargo_crate_version;
+use self_update::{cargo_crate_version, ReleaseAsset};
 use std::path::Path;
 use std::time::Duration;
 use tokio::time::{interval_at, Instant};
 use tracing::{error, info};
+
+/// The release archive built for exactly this target.
+///
+/// `self_update` would otherwise fall back to any archive matching `binaries`,
+/// and could install the build of another platform on an incomplete release.
+fn release_asset(assets: &[ReleaseAsset], target: &str) -> Option<ReleaseAsset> {
+    assets
+        .iter()
+        .find(|asset| asset.name().contains("binaries") && asset.name().contains(target))
+        .cloned()
+}
 
 /// Update the Woodstock client to the latest version.
 ///
@@ -15,10 +26,10 @@ pub fn update<P: AsRef<Path>>(_config_path: P, automatic: bool) -> Result<()> {
     info!("Checking for updates...");
 
     let result = self_update::backends::gitea::Update::configure()
-        .with_host("https://gogs.shadoware.org")
+        .host("https://gogs.shadoware.org")
         .repo_owner("ShadowareOrg")
         .repo_name("woodstock-backup")
-        .identifier("binaries")
+        .asset_matcher(|assets| release_asset(assets, self_update::get_target()))
         .bin_name("ws_client_daemon")
         .show_download_progress(true)
         .current_version(cargo_crate_version!())
@@ -27,10 +38,10 @@ pub fn update<P: AsRef<Path>>(_config_path: P, automatic: bool) -> Result<()> {
         .update()?;
 
     match result {
-        self_update::Status::UpToDate(_) => {
+        self_update::VersionStatus::UpToDate(_) => {
             info!("Already up-to-date");
         }
-        self_update::Status::Updated(version) => {
+        self_update::VersionStatus::Updated(version) => {
             #[cfg(windows)]
             {
                 use std::os::windows::process::CommandExt;
@@ -70,6 +81,7 @@ pub fn update<P: AsRef<Path>>(_config_path: P, automatic: bool) -> Result<()> {
 
             info!("Updated to {}", version);
         }
+        status => info!("Update finished: {}", status.version()),
     }
 
     Ok(())
@@ -95,5 +107,27 @@ pub async fn schedule_weekly_updates<P: AsRef<Path>>(config_path: P, update_dela
         } else {
             info!("Scheduled update completed successfully");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_an_archive_of_the_running_target_is_installed() {
+        let asset = |name: &str| ReleaseAsset::new(name, "https://example.invalid");
+        let assets = [
+            asset("woodstock-client_2.1.0_amd64.deb"),
+            asset("binaries-windows-x86_64-pc-windows-msvc.zip"),
+            asset("binaries-linux-x86_64-unknown-linux-gnu.zip"),
+        ];
+        let chosen = |target| release_asset(&assets, target).map(|a| a.name().to_string());
+
+        assert_eq!(
+            chosen("x86_64-unknown-linux-gnu").as_deref(),
+            Some("binaries-linux-x86_64-unknown-linux-gnu.zip")
+        );
+        assert_eq!(chosen("x86_64-unknown-freebsd"), None);
     }
 }

@@ -134,6 +134,7 @@ Nothing to do to keep the previous behaviour.
 | redis 0.32 → 1.x | None for users. The new 500 ms response timeout is disabled. |
 | jsonwebtoken 12, rsa 0.10, sha3 0.12 | Empty agent `secret` refused. Existing keys and certificates stay valid. `sha3` no longer has its `asm` feature: pools using SHA3-256 may hash more slowly (not measured). |
 | axum-server 0.9, utoipa 6, utoipa-swagger-ui 10, zip 9, async_zip | None expected. |
+| self_update (fork) → 1.4 | Agents only install the archive built for their exact target. |
 | cron 0.17 | None: cron expressions keep the same meaning. |
 | sysinfo, fuser, mdns-sd, if-addrs, dns-lookup, nix, dirs, lru | Disk statistics and server uptime now report an error when the system cannot provide them. Building needs Rust 1.95. |
 | windows, windows-sys 0.101, tracing-etw 0.3 | None expected. Compiled for Windows, not run on it. |
