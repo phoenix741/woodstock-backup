@@ -176,7 +176,7 @@ pub async fn set_scanner_status(
     next_wakeup: DateTime<Local>,
     next_wakeup_reason: &ScannerWakeupReason,
 ) {
-    let Ok(mut con) = redis_client.get_multiplexed_async_connection().await else {
+    let Ok(mut con) = woodstock::utils::redis_connection::multiplexed(&redis_client).await else {
         warn!("Failed to get Redis connection to persist scanner status");
         return;
     };
@@ -222,7 +222,7 @@ pub async fn set_scanner_status(
 /// Reads the scanner loop's last persisted status, if any (absent before the scheduler's
 /// first iteration, or once the TTL above has lapsed with no scheduler running to refresh it).
 pub async fn get_scanner_status(redis_client: &redis::Client) -> Option<ScannerStatus> {
-    let mut con = match redis_client.get_multiplexed_async_connection().await {
+    let mut con = match woodstock::utils::redis_connection::multiplexed(&redis_client).await {
         Ok(con) => con,
         Err(e) => {
             warn!("Failed to get Redis connection to read scanner status: {e}");

@@ -77,7 +77,8 @@ impl Producers {
                 let redis_client = redis_client.clone();
                 let key = key.clone();
                 async move {
-                    let mut conn = redis_client.get_multiplexed_tokio_connection().await?;
+                    let mut conn =
+                        woodstock::utils::redis_connection::multiplexed(&redis_client).await?;
                     redis::cmd("SET")
                         .arg(&[&key, "1", "NX", "PX", &ttl_ms.to_string()])
                         .query_async(&mut conn)

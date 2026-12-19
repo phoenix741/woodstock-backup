@@ -114,7 +114,6 @@ redis = { workspace = true, features = [
   "aio",
   "tokio-comp",
   "connection-manager",
-  "safe_iterators",
   "streams",
 ] }
 

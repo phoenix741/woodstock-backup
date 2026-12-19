@@ -5,7 +5,6 @@
 //! written only once.
 
 use eyre::{Result, WrapErr};
-use redis::aio::ConnectionManager;
 use std::sync::Arc;
 use tracing::info;
 use woodstock::{
@@ -54,9 +53,10 @@ impl SharedState {
 
         let scheduler = Arc::new(Scheduler::new(config.clone()));
         // Dedicated ConnectionManager for the hosts cache (list + per-host config).
-        let hosts_cache_conn = ConnectionManager::new(redis_client.clone())
-            .await
-            .wrap_err("Failed to create ConnectionManager for hosts cache")?;
+        let hosts_cache_conn =
+            woodstock::utils::redis_connection::connection_manager(redis_client.clone())
+                .await
+                .wrap_err("Failed to create ConnectionManager for hosts cache")?;
         let hosts = Arc::new(Hosts::with_redis_conn(
             config.clone(),
             scheduler.clone(),
@@ -71,9 +71,10 @@ impl SharedState {
         //     commands on shared connections.
         // The underlying redis::Client is still shared; only this managed connection
         // is dedicated to the backup notification publisher.
-        let backup_conn = ConnectionManager::new(redis_client.clone())
-            .await
-            .wrap_err("Failed to create ConnectionManager for backup notifier")?;
+        let backup_conn =
+            woodstock::utils::redis_connection::connection_manager(redis_client.clone())
+                .await
+                .wrap_err("Failed to create ConnectionManager for backup notifier")?;
         let backups = Arc::new(Backups::with_redis_publisher(config.clone(), backup_conn));
         let resolver = Arc::new(
             SocketAddrResolver::new(redis_client.clone())

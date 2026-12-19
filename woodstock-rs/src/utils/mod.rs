@@ -26,6 +26,8 @@ pub mod files;
 pub mod lock_redis;
 /// Provides utilities for path manipulation.
 pub mod path;
+/// The only way to open a Redis connection, so every one gets the same timeouts.
+pub mod redis_connection;
 /// Restore-side filesystem metadata operations (special nodes, symlinks,
 /// permissions, xattrs, ACLs) — shared between `client-rs`'s restore path
 /// and `archiving::fs_materialize`.

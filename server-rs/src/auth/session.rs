@@ -76,7 +76,7 @@ pub async fn create_flow(
     nonce: String,
     return_to: String,
 ) -> Result<(), ApiError> {
-    let mut conn = redis_client.get_multiplexed_async_connection().await?;
+    let mut conn = woodstock::utils::redis_connection::multiplexed(&redis_client).await?;
     let payload = serde_json::to_string(&FlowData {
         pkce_verifier,
         nonce,
@@ -99,7 +99,9 @@ pub async fn consume_flow(
     redis_client: &redis::Client,
     state: &str,
 ) -> Option<(String, String, String)> {
-    let mut conn = redis_client.get_multiplexed_async_connection().await.ok()?;
+    let mut conn = woodstock::utils::redis_connection::multiplexed(&redis_client)
+        .await
+        .ok()?;
     let raw: Option<String> = conn.get_del(flow_key(state)).await.ok()?;
     let flow: FlowData = serde_json::from_str(&raw?).ok()?;
     Some((flow.pkce_verifier, flow.nonce, flow.return_to))
@@ -113,7 +115,7 @@ pub async fn create_session(
     ttl_secs: u64,
 ) -> Result<String, ApiError> {
     let sid = random_token();
-    let mut conn = redis_client.get_multiplexed_async_connection().await?;
+    let mut conn = woodstock::utils::redis_connection::multiplexed(&redis_client).await?;
     let payload = serde_json::to_string(data)?;
     conn.set_ex::<_, _, ()>(session_key(&sid), payload, ttl_secs)
         .await?;
@@ -124,7 +126,9 @@ pub async fn create_session(
 /// unavailable, corrupt payload) — all of which mean "treat this request as
 /// unauthenticated", not a hard failure.
 pub async fn load_session(redis_client: &redis::Client, sid: &str) -> Option<SessionData> {
-    let mut conn = redis_client.get_multiplexed_async_connection().await.ok()?;
+    let mut conn = woodstock::utils::redis_connection::multiplexed(&redis_client)
+        .await
+        .ok()?;
     let raw: Option<String> = conn.get(session_key(sid)).await.ok()?;
     serde_json::from_str(&raw?).ok()
 }
@@ -132,7 +136,7 @@ pub async fn load_session(redis_client: &redis::Client, sid: &str) -> Option<Ses
 /// Deletes a session (logout). Best-effort: a Redis failure here just means the session
 /// outlives the user's click on "logout" until its TTL naturally expires.
 pub async fn delete_session(redis_client: &redis::Client, sid: &str) {
-    if let Ok(mut conn) = redis_client.get_multiplexed_async_connection().await {
+    if let Ok(mut conn) = woodstock::utils::redis_connection::multiplexed(&redis_client).await {
         if let Err(e) = conn.del::<_, ()>(session_key(sid)).await {
             warn!("Failed to delete session on logout: {e}");
         }

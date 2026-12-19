@@ -2,10 +2,11 @@ use apalis::{
     layers::{retry::RetryPolicy, WorkerBuilderExt},
     prelude::*,
 };
-use apalis_redis::{connect, Config as RedisConfig, RedisStorage};
+use apalis_redis::{Config as RedisConfig, RedisStorage};
 use eyre::Result;
 use serde::{de::DeserializeOwned, Serialize};
 use std::time::Duration;
+use woodstock::utils::redis_connection::connection_manager;
 
 use crate::jobs::types::{
     ArchiveJobData, BackupQueueJob, MaintenanceJobData, QueueName, RestoreJobData, ScheduleQueueJob,
@@ -72,7 +73,8 @@ pub async fn queue_storage<T>(
         .queue(queue)
         .heartbeat_interval(KEEP_ALIVE)
         .missed_heartbeats(usize::try_from(missed_heartbeats)?.max(2));
-    Ok(RedisStorage::new(connect(redis_url).await?).with_config(config))
+    let conn = connection_manager(redis::Client::open(redis_url)?).await?;
+    Ok(RedisStorage::new(conn).with_config(config))
 }
 
 /// Pushes a job and returns its id, which also identifies it in the progress

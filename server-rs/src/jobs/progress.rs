@@ -74,7 +74,7 @@ fn cancel_key(job_id: &str) -> String {
 ///
 /// Returns an error if the Redis connection or command fails.
 pub async fn request_cancel(client: &RedisClient, job_id: &str) -> Result<()> {
-    let mut conn = client.get_multiplexed_async_connection().await?;
+    let mut conn = woodstock::utils::redis_connection::multiplexed(&client).await?;
     let _: () = conn
         .set_ex(cancel_key(job_id), "1", CANCEL_TTL_SECS)
         .await?;
@@ -87,7 +87,7 @@ pub async fn request_cancel(client: &RedisClient, job_id: &str) -> Result<()> {
 ///
 /// Returns an error if the Redis connection or command fails.
 pub async fn is_cancel_requested(client: &RedisClient, job_id: &str) -> Result<bool> {
-    let mut conn = client.get_multiplexed_async_connection().await?;
+    let mut conn = woodstock::utils::redis_connection::multiplexed(&client).await?;
     let exists: bool = conn.exists(cancel_key(job_id)).await?;
     Ok(exists)
 }
@@ -99,7 +99,7 @@ pub async fn is_cancel_requested(client: &RedisClient, job_id: &str) -> Result<b
 ///
 /// Returns an error if the Redis connection or command fails.
 pub async fn clear_cancel_request(client: &RedisClient, job_id: &str) -> Result<()> {
-    let mut conn = client.get_multiplexed_async_connection().await?;
+    let mut conn = woodstock::utils::redis_connection::multiplexed(&client).await?;
     let _: () = conn.del(cancel_key(job_id)).await?;
     Ok(())
 }
@@ -183,7 +183,9 @@ pub fn spawn_cancel_watcher(
         // A held `ConnectionManager` (auto-reconnecting) rather than a fresh
         // connection per poll: an 8-hour backup polling every 2s would
         // otherwise open ~14k short-lived TCP connections over its lifetime.
-        let mut conn = match ConnectionManager::new(watcher_client).await {
+        let mut conn = match woodstock::utils::redis_connection::connection_manager(watcher_client)
+            .await
+        {
             Ok(conn) => conn,
             Err(err) => {
                 warn!("Cancel watcher: failed to connect to Redis for job {watcher_job_id}: {err}");
@@ -741,7 +743,8 @@ pub struct ProgressPublisher {
 impl ProgressPublisher {
     pub async fn new(client: RedisClient) -> Result<Self> {
         // Création d'un ConnectionManager asynchrone (redis-rs 0.32)
-        let manager = ConnectionManager::new(client.clone()).await?;
+        let manager =
+            woodstock::utils::redis_connection::connection_manager(client.clone()).await?;
         Ok(Self {
             _client: client,
             conn: Arc::new(Mutex::new(manager)),
@@ -1055,7 +1058,8 @@ pub struct ProgressReader {
 impl ProgressReader {
     pub async fn new(client: RedisClient) -> Result<Self> {
         // Création d'un ConnectionManager asynchrone (redis-rs 0.32)
-        let manager = ConnectionManager::new(client.clone()).await?;
+        let manager =
+            woodstock::utils::redis_connection::connection_manager(client.clone()).await?;
         Ok(Self {
             client,
             conn: Arc::new(Mutex::new(manager)),

@@ -7,7 +7,8 @@ use mdns_sd::{HostnameResolutionEvent, ResolvedService, ScopedIp, ServiceDaemon,
 use dns_lookup::lookup_host;
 use eyre::Result;
 use redis::{
-    from_redis_value, AsyncCommands, FromRedisValue, RedisError, RedisResult, ToRedisArgs, Value,
+    from_redis_value, AsyncCommands, FromRedisValue, ParsingError, RedisResult, ToRedisArgs,
+    ToSingleRedisArg, Value,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -147,7 +148,7 @@ pub struct SocketAddrInformation {
 }
 
 impl FromRedisValue for SocketAddrInformation {
-    fn from_redis_value(v: &Value) -> RedisResult<Self> {
+    fn from_redis_value(v: Value) -> Result<Self, ParsingError> {
         let v: String = from_redis_value(v)?;
 
         debug!("Deserialize: {}", v);
@@ -155,17 +156,15 @@ impl FromRedisValue for SocketAddrInformation {
         let v: SocketAddrInformation = match serde_json::from_str(&v) {
             Ok(v) => v,
             Err(e) => {
-                return RedisResult::Err(RedisError::from((
-                    redis::ErrorKind::TypeError,
-                    "Invalid content",
-                    e.to_string(),
-                )));
+                return Err(format!("Invalid content: {e}").into());
             }
         };
 
-        RedisResult::Ok(v)
+        Ok(v)
     }
 }
+
+impl ToSingleRedisArg for SocketAddrInformation {}
 
 impl ToRedisArgs for SocketAddrInformation {
     fn write_redis_args<W>(&self, out: &mut W)
@@ -240,7 +239,7 @@ impl SocketAddrResolver {
     ///
     /// Returns an error if the connection to Redis fails or if the registration operation fails.
     pub async fn register_service(&self, information: &SocketAddrInformation) -> Result<()> {
-        let mut con = self.redis.get_multiplexed_async_connection().await?;
+        let mut con = crate::utils::redis_connection::multiplexed(&self.redis).await?;
         let hostname = information.hostname.clone();
 
         // Read the previous state first: this is how we tell a genuine offline->online
@@ -331,7 +330,7 @@ impl SocketAddrResolver {
             return;
         };
 
-        match redis.get_multiplexed_async_connection().await {
+        match crate::utils::redis_connection::multiplexed(&redis).await {
             Ok(mut con) => {
                 // Capped so a scheduler that's down for a while (and therefore not
                 // consuming/acking) can't let this stream grow unbounded — durability of
@@ -371,7 +370,7 @@ impl SocketAddrResolver {
     ///
     /// Returns an error if the connection to Redis fails or if the retrieval operation fails.
     pub async fn get_informations(&self, hostname: &str) -> Result<Option<SocketAddrInformation>> {
-        let mut con = self.redis.get_multiplexed_async_connection().await?;
+        let mut con = crate::utils::redis_connection::multiplexed(&self.redis).await?;
         let result = con.hget(REDIS_WOODSTOCK_KEY_DNS, hostname).await?;
 
         Ok(result)
@@ -387,7 +386,7 @@ impl SocketAddrResolver {
     ///
     /// Returns an error if the connection to Redis fails or if the retrieval operation fails.
     pub async fn get_all_informations(&self) -> Result<HashMap<String, SocketAddrInformation>> {
-        let mut con = self.redis.get_multiplexed_async_connection().await?;
+        let mut con = crate::utils::redis_connection::multiplexed(&self.redis).await?;
         let result = con.hgetall(REDIS_WOODSTOCK_KEY_DNS).await?;
 
         Ok(result)

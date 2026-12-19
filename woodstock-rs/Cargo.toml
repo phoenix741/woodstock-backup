@@ -53,7 +53,6 @@ redis = { workspace = true, features = [
   "aio",
   "tokio-comp",
   "streams",
-  "safe_iterators",
 ] }
 rsa = "^0.9"
 serde = { workspace = true }
