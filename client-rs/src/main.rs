@@ -245,6 +245,8 @@ use updater::{schedule_weekly_updates, update};
 async fn main() -> Result<()> {
     // Install the global crypto provider for rustls 0.23+
     // We ignore the error if it is already installed.
+    // rustls deprecates `ring` to push aws-lc-rs; switching provider is out of scope.
+    #[allow(deprecated)]
     let _ = ring::default_provider().install_default();
 
     color_eyre::install()?;

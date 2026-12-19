@@ -45,6 +45,8 @@ async fn main() -> Result<()> {
         .await?;
 
     // Initialize crypto provider for rustls before any TLS operations
+    // rustls deprecates `ring` to push aws-lc-rs; switching provider is out of scope.
+    #[allow(deprecated)]
     rustls::crypto::ring::default_provider()
         .install_default()
         .map_err(|_| eyre::eyre!("Failed to install crypto provider"))?;
@@ -138,12 +140,16 @@ async fn build_tls_config(config: &Configuration) -> Result<RustlsConfig> {
     }
 
     // Create client cert verifier
+    // rustls deprecates `ring` to push aws-lc-rs; switching provider is out of scope.
+    #[allow(deprecated)]
     let client_verifier = WebPkiClientVerifier::builder(root_store.into())
         .allow_unauthenticated()
         .build()
         .map_err(|e| eyre!("Failed to build client verifier: {}", e))?;
 
     // Build TLS server config with client cert verification
+    // rustls deprecates `ring` to push aws-lc-rs; switching provider is out of scope.
+    #[allow(deprecated)]
     let tls_config = rustls::ServerConfig::builder()
         .with_client_cert_verifier(client_verifier)
         .with_single_cert(certs, private_key)

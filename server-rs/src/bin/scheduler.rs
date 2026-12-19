@@ -66,6 +66,8 @@ async fn main() -> Result<()> {
     color_eyre::install()?;
 
     // Initialize crypto provider for rustls before any TLS operations
+    // rustls deprecates `ring` to push aws-lc-rs; switching provider is out of scope.
+    #[allow(deprecated)]
     rustls::crypto::ring::default_provider()
         .install_default()
         .map_err(|_| eyre!("Failed to install crypto provider"))?;
