@@ -4,6 +4,12 @@ Read this before upgrading. The first section is mandatory for every installatio
 
 Nothing changes in the storage format of the pool: existing backups stay readable.
 
+## Before the release reaches your agents
+
+**Windows agents update themselves by default.** An agent can move to 2.1.0 before you touch the
+server, and 2.1.0 does not start with an empty `secret` (`secret: ""` in `config.yaml`). Check this
+setting first, or set `autoUpdate: false` until you have.
+
 ## Every installation
 
 ### 1. Save what a rollback would need
@@ -16,12 +22,14 @@ cd /var/lib/woodstock   # your BACKUP_PATH
 tar czf ~/woodstock-2.0.0-metadata.tar.gz config hosts/*/backup.yml
 ```
 
-If you go back to 2.0.0, restore these files **before** starting the services.
+To go back to 2.0.0: stop the services, restore these files, purge the job queues as in step 2
+(2.0.0 cannot read the jobs of 2.1.0 either), then start 2.0.0. Backups made with 2.1.0 are no longer
+listed once the old `backup.yml` files are restored.
 
 ### 2. Purge the job queues
 
 The job queue library (apalis) changed its storage format. A 2.1.0 worker crashes on a job queued by
-2.0.0 (`Missing attempts in metadata`).
+2.0.0: it fails with `Missing attempts in metadata` and restarts.
 
 1. Wait for the running backups and restores to finish.
 2. Stop **every** Woodstock service (API, client API, worker, scheduler). Keep Valkey/Redis running.
@@ -31,7 +39,7 @@ With Docker Compose:
 
 ```bash
 docker compose exec -T valkey sh -c \
-  'for q in schedule backup interactive maintenance; do
+  'for q in schedule nightly backup interactive maintenance; do
      valkey-cli --scan --pattern "$q:*" | xargs -r valkey-cli del
    done'
 ```
@@ -39,7 +47,7 @@ docker compose exec -T valkey sh -c \
 With a local Valkey or Redis:
 
 ```bash
-for q in schedule backup interactive maintenance; do
+for q in schedule nightly backup interactive maintenance; do
   redis-cli --scan --pattern "$q:*" | xargs -r redis-cli del
 done
 ```
@@ -87,6 +95,7 @@ sudo cp /etc/woodstock/config.yaml ~/woodstock-agent-config.yaml
 # Edit your apt source for the ShadowareOrg repository: replace "bookworm" with "trixie"
 sudo apt update
 sudo apt install woodstock-client        # replaces woodstock-client-rs
+sudo apt install woodstock-cli           # only if you had woodstock-cli-rs
 # Check that /etc/woodstock/config.yaml still holds your settings; restore the copy if not
 sudo systemctl enable --now woodstock-client
 systemctl status woodstock-client
@@ -123,14 +132,14 @@ Nothing to do to keep the previous behaviour.
 | ------- | ----------- |
 | apalis 0.7 → 1.x | Queues must be purged (see above). `apalis-cron` is no longer used. |
 | redis 0.32 → 1.x | None for users. The new 500 ms response timeout is disabled. |
-| jsonwebtoken 12, rsa 0.10, sha3 0.12 | Empty agent `secret` refused. Existing keys and certificates stay valid. |
+| jsonwebtoken 12, rsa 0.10, sha3 0.12 | Empty agent `secret` refused. Existing keys and certificates stay valid. `sha3` no longer has its `asm` feature: pools using SHA3-256 may hash more slowly (not measured). |
 | axum-server 0.9, utoipa 6, utoipa-swagger-ui 10, zip 9, async_zip | None expected. |
 | cron 0.17 | None: cron expressions keep the same meaning. |
-| sysinfo, fuser, mdns-sd, if-addrs, dns-lookup, nix, dirs, lru | None expected. Building needs Rust 1.95. |
+| sysinfo, fuser, mdns-sd, if-addrs, dns-lookup, nix, dirs, lru | Disk statistics and server uptime now report an error when the system cannot provide them. Building needs Rust 1.95. |
 | windows, windows-sys 0.101, tracing-etw 0.3 | None expected. Compiled for Windows, not run on it. |
 | Vite 8, unplugin-vue-markdown 32, markdown-it-prism 4 | None for users. |
 | graphql-codegen 8 / client-preset 7, TypeScript 6, Node types 26 | Developers only. Regenerate with `npm run generate`. |
-| npm-run-all2 9, @semantic-release/changelog 7 and git 11 | Developers and CI: Node 24.15 or later. |
+| npm-run-all2 9, @semantic-release/changelog 7 and git 11 | Developers and CI: Node 22.22.2+ or 24.15+. |
 
 Not upgraded yet, because a dependency does not accept them: `@apollo/client` 4, `graphql` 17,
 `mermaid` 13, TypeScript 7.
