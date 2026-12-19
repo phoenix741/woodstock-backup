@@ -132,7 +132,6 @@ serde_yaml_ng = { workspace = true }
 validator = { version = "0.21", features = ["derive"] }
 
 # Configuration
-config = "0.15.27"
 
 # Logging and tracing
 tracing = "0.1"

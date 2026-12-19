@@ -5,7 +5,6 @@ edition = "2021"
 
 [dependencies]
 woodstock-rs = { path = "../woodstock-rs" }
-woodstock-client-rs = { path = "../client-rs" }
 
 eyre = { workspace = true }
 futures = { workspace = true }
@@ -19,3 +18,4 @@ tonic = { workspace = true, features = ["tls-native-roots", "gzip"] }
 uuid = { workspace = true }
 
 [dev-dependencies]
+woodstock-client-rs = { path = "../client-rs" }

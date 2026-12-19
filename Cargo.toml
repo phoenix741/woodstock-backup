@@ -74,7 +74,6 @@ redis = { version = "1.8", features = [
 ] }
 sysinfo = { version = "^0.40", default-features = true }
 tower = "^0.5"
-libc = "^0.2"
 
 # CLI and console
 clap = { version = "^4.6", features = ["derive"] }
