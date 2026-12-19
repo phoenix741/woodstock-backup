@@ -52,7 +52,7 @@ services:
     # Overrides default command so things don't shut down after the process ends.
     command: /bin/sh -c "while sleep 1000; do :; done"
   valkey:
-    image: "valkey/valkey:8-alpine"
+    image: "valkey/valkey:9-alpine"
     command: valkey-server --save 60 1 --loglevel warning
     ports:
       - "6379:6379"
