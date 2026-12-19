@@ -8,7 +8,7 @@ Nothing changes in the storage format of the pool: existing backups stay readabl
 
 **Windows agents update themselves by default.** An agent can move to 2.1.0 before you touch the
 server, and 2.1.0 does not start with an empty `secret` (`secret: ""` in `config.yaml`). Check this
-setting first, or set `autoUpdate: false` until you have.
+setting first, or set `auto_update: false` until you have.
 
 ## Every installation
 
