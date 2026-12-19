@@ -742,7 +742,7 @@ pub struct ProgressPublisher {
 
 impl ProgressPublisher {
     pub async fn new(client: RedisClient) -> Result<Self> {
-        // Création d'un ConnectionManager asynchrone (redis-rs 0.32)
+        // Création d'un ConnectionManager asynchrone
         let manager =
             woodstock::utils::redis_connection::connection_manager(client.clone()).await?;
         Ok(Self {
@@ -1057,7 +1057,7 @@ pub struct ProgressReader {
 
 impl ProgressReader {
     pub async fn new(client: RedisClient) -> Result<Self> {
-        // Création d'un ConnectionManager asynchrone (redis-rs 0.32)
+        // Création d'un ConnectionManager asynchrone
         let manager =
             woodstock::utils::redis_connection::connection_manager(client.clone()).await?;
         Ok(Self {

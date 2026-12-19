@@ -1,7 +1,9 @@
-//! Redis connections without a response timeout.
+//! Redis connections without timeouts, as with redis 0.32.
 //!
-//! redis 1.x gives up on a reply after 500 ms by default. That breaks blocking
-//! reads (`XREAD BLOCK`) and, on a busy server, would drop distributed locks.
+//! redis 1.x gives up on a reply after 500 ms and on a connection attempt after
+//! 1 s. The first breaks blocking reads (`XREAD BLOCK`); both would make a busy
+//! server drop distributed locks. Open command connections here. Pub/sub
+//! connections have no reply to wait for and are opened directly.
 
 use redis::{
     aio::{ConnectionManager, ConnectionManagerConfig, MultiplexedConnection},

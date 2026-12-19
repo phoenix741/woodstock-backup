@@ -17,6 +17,26 @@ use woodstock_server_rs::{
 /// turn into a busy loop.
 const WORKER_RESTART_DELAY: Duration = Duration::from_secs(5);
 
+/// Runs the worker of one queue until it stops, starting it again after a
+/// failure: a Redis error is enough to stop an Apalis worker. Each queue has its
+/// own monitor, so the pause before a restart does not hold up the other workers.
+async fn keep_running(register: impl Fn(Monitor) -> Monitor) {
+    loop {
+        let monitor = register(Monitor::new()).on_event(|worker, event| match event {
+            Event::Error(err) => {
+                error!(worker = %worker.name(), error = %err, "Apalis worker event")
+            }
+            Event::HeartBeat => {}
+            _ => info!(worker = %worker.name(), "Event: {event}"),
+        });
+        match monitor.run().await {
+            Ok(()) => return,
+            Err(err) => error!(error = %err, "Apalis worker failed, restarting"),
+        }
+        tokio::time::sleep(WORKER_RESTART_DELAY).await;
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     color_eyre::install()?;
@@ -56,10 +76,9 @@ async fn main() -> Result<()> {
 
     let executors = JobExecutors::new().with_progress(state.progress_publisher.clone());
 
-    // Lancer les 3 workers
-    let mut monitor = Monitor::new();
+    // One factory per queue: `keep_running` builds its worker again after a failure.
     // backup
-    monitor = monitor.register({
+    let backup = {
         let storage = state.apalis_redis_storage.backup_storage.clone();
         let execs = executors.clone();
         let state = state.clone();
@@ -93,9 +112,9 @@ async fn main() -> Result<()> {
                     },
                 )
         }
-    });
+    };
     // interactive (restore)
-    monitor = monitor.register({
+    let interactive = {
         let storage = state.apalis_redis_storage.interactive_storage.clone();
         let execs = executors.clone();
         let state = state.clone();
@@ -127,9 +146,9 @@ async fn main() -> Result<()> {
                 },
             )
         }
-    });
+    };
     // maintenance
-    monitor = monitor.register({
+    let maintenance = {
         let storage = state.apalis_redis_storage.maintenance_storage.clone();
         let execs = executors.clone();
         let state = state.clone();
@@ -168,10 +187,10 @@ async fn main() -> Result<()> {
                 },
             )
         }
-    });
+    };
 
     // archive
-    monitor = monitor.register({
+    let archive = {
         let storage = state.apalis_redis_storage.archive_storage.clone();
         let execs = executors.clone();
         let state = state.clone();
@@ -206,32 +225,14 @@ async fn main() -> Result<()> {
                 },
             )
         }
-    });
+    };
 
-    monitor
-        // .shutdown_timeout(Duration::from_secs(5))
-        // A worker stops on its first Redis error: start it again rather than
-        // leaving its queue without a consumer.
-        .should_restart(|worker, error| {
-            error!(worker = %worker.name(), error = %error, "Apalis worker failed, restarting");
-            std::thread::sleep(WORKER_RESTART_DELAY);
-            true
-        })
-        .on_event(|worker, event| match event {
-            Event::Error(err) => {
-                error!(worker = %worker.name(), error = %err, "Apalis worker event")
-            }
-            Event::HeartBeat => {}
-            _ => info!(worker = %worker.name(), "Event: {event}"),
-        })
-        .run()
-        // .run_with_signal(async {
-        //     info!("Monitor started");
-        //     tokio::signal::ctrl_c().await?;
-        //     info!("Monitor starting shutdown");
-        //     Ok(())
-        // })
-        .await?;
+    tokio::join!(
+        keep_running(|monitor| monitor.register(backup.clone())),
+        keep_running(|monitor| monitor.register(interactive.clone())),
+        keep_running(|monitor| monitor.register(maintenance.clone())),
+        keep_running(|monitor| monitor.register(archive.clone())),
+    );
 
     info!("Job worker shutting down");
     Ok(())

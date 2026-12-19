@@ -60,6 +60,7 @@ impl WoodstockClient {
     /// # Returns
     ///
     /// A new instance of `WoodstockClient`.
+    ///
     /// # Errors
     ///
     /// Fails if the configured `secret` cannot sign session tokens.

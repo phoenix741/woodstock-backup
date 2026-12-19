@@ -72,6 +72,7 @@ impl Service {
     /// # Returns
     ///
     /// A new instance of the `Service` struct.
+    ///
     /// # Errors
     ///
     /// Fails if the configured `secret` is empty.
