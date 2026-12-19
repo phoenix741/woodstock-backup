@@ -765,7 +765,14 @@ impl Filesystem for WoodstockFileSystem {
         });
     }
 
-    fn open(&self, _req: &Request, ino: INodeNo, _flags: OpenFlags, reply: ReplyOpen) {
+    fn open(
+        &self,
+        _req: &Request,
+        ino: INodeNo,
+        _flags: OpenFlags,
+        _kill_suid_gid: bool,
+        reply: ReplyOpen,
+    ) {
         let inner = Arc::clone(&self.inner);
         let ino = ino.0;
 

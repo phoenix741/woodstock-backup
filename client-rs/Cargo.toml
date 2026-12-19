@@ -54,13 +54,13 @@ path = "src/console.rs"
 async-stream = { workspace = true }
 clap = { workspace = true }
 color-eyre = { workspace = true }
-dirs = "^6.0"
+dirs = "^7.0"
 eyre = { workspace = true }
 futures = { workspace = true }
 globset = { workspace = true }
 hex = { workspace = true }
 hostname = { workspace = true }
-if-addrs = "0.15.0"
+if-addrs = "0.16.0"
 jsonwebtoken = { workspace = true }
 rand = { workspace = true }
 reqwest = { workspace = true, default-features = false, features = [
@@ -93,7 +93,7 @@ serde-env = "0.3.1"
 mdns-sd = { workspace = true, optional = true }
 
 [target.'cfg(unix)'.dependencies]
-nix = { version = "^0.31", features = ["fs"] }
+nix = { version = "^0.32", features = ["fs"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 mnt = "0.3.1"

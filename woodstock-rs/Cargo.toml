@@ -36,7 +36,7 @@ async-walkdir = "^2.2"
 base64 = { workspace = true }
 bytes = "^1.12"
 chrono = { workspace = true }
-dns-lookup = "^3.0"
+dns-lookup = "^4.0"
 eyre = { workspace = true }
 futures = { workspace = true }
 globset = { workspace = true }

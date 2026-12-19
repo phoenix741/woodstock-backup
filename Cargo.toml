@@ -63,16 +63,16 @@ hex = { version = "^0.4", features = ["serde"] }
 hostname = "^0.4"
 chrono = { version = "^0.4", features = ["serde"] }
 rand = "^0.10"
-lru = "^0.18"
+lru = "^0.19"
 hyper-util = "^0.1"
 jsonwebtoken = { version = "^12.0", features = ["rust_crypto"] }
-mdns-sd = "^0.20"
+mdns-sd = "^0.23"
 redis = { version = "1.8", features = [
   "aio",
   "tokio-comp",
   "connection-manager",
 ] }
-sysinfo = { version = "^0.39", default-features = true }
+sysinfo = { version = "^0.40", default-features = true }
 tower = "^0.5"
 libc = "^0.2"
 
