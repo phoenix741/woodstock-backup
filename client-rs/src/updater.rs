@@ -4,6 +4,7 @@ use eyre::Result;
 use self_update::{cargo_crate_version, ReleaseAsset};
 use std::path::Path;
 use std::time::Duration;
+use tokio::task::spawn_blocking;
 use tokio::time::{interval_at, Instant};
 use tracing::{error, info};
 
@@ -102,10 +103,12 @@ pub async fn schedule_weekly_updates<P: AsRef<Path>>(config_path: P, update_dela
     loop {
         interval.tick().await;
         info!("Running scheduled update check...");
-        if let Err(err) = update(config_path.as_ref(), true) {
-            error!("Scheduled update failed: {}", err);
-        } else {
-            info!("Scheduled update completed successfully");
+        // `update` uses a blocking HTTP client, which panics on an async thread.
+        let path = config_path.as_ref().to_path_buf();
+        match spawn_blocking(move || update(path, true)).await {
+            Ok(Ok(())) => info!("Scheduled update completed successfully"),
+            Ok(Err(err)) => error!("Scheduled update failed: {}", err),
+            Err(err) => error!("Scheduled update task failed: {}", err),
         }
     }
 }
