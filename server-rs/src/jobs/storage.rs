@@ -133,14 +133,14 @@ impl ApalisRedisStorage {
 
 /// Middleware shared by every worker: retries, panic isolation and concurrency.
 pub type WorkerLayers = tower::layer::util::Stack<
-    tower::limit::ConcurrencyLimitLayer,
+    apalis::layers::catch_panic::CatchPanicLayer<
+        fn(&Box<dyn std::any::Any + Send>) -> AbortError,
+        AbortError,
+    >,
     tower::layer::util::Stack<
-        apalis::layers::catch_panic::CatchPanicLayer<
-            fn(&Box<dyn std::any::Any + Send>) -> AbortError,
-            AbortError,
-        >,
+        tower::retry::RetryLayer<RetryPolicy>,
         tower::layer::util::Stack<
-            tower::retry::RetryLayer<RetryPolicy>,
+            tower::limit::ConcurrencyLimitLayer,
             tower::layer::util::Identity,
         >,
     >,
@@ -168,7 +168,8 @@ where
 {
     WorkerBuilder::new(format!("{name}-{}", ulid::Ulid::generate()))
         .backend(storage.poll_with_interval(POLL_INTERVAL))
+        // Outermost, so that the retries of a job stay within its slot
+        .concurrency(concurrency)
         .retry(RetryPolicy::retries(RETRIES))
         .catch_panic()
-        .concurrency(concurrency)
 }
