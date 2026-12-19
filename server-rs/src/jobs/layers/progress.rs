@@ -1,10 +1,11 @@
 //! Middleware Tower pour publier Started/Completed/Failed automatiquement
 
+use std::fmt::Display;
 use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
-use apalis::prelude::Request;
+use apalis::prelude::Task;
 use tower::{Layer, Service};
 use tracing::{debug, warn};
 
@@ -40,28 +41,32 @@ pub struct ProgressService<S> {
     publisher: ProgressPublisher,
 }
 
-impl<S, J, C, E> Service<Request<J, C>> for ProgressService<S>
+impl<S, J> Service<Task<J>> for ProgressService<S>
 where
-    S: Service<Request<J, C>, Error = E> + 'static,
+    S: Service<Task<J>> + 'static,
+    S::Error: Display + Send + Sync + 'static,
     S::Future: Send + 'static,
     S::Response: Send + 'static,
-    E: std::error::Error + Send + Sync + 'static,
     J: ToJobKind,
 {
     type Response = S::Response;
-    type Error = E;
+    type Error = S::Error;
     type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
 
     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
         self.inner.poll_ready(cx)
     }
 
-    fn call(&mut self, req: Request<J, C>) -> Self::Future
+    fn call(&mut self, req: Task<J>) -> Self::Future
     where
-        <S as Service<Request<J, C>>>::Response: Send,
+        <S as Service<Task<J>>>::Response: Send,
     {
         // Récupère l'identifiant du job depuis les parties de la requête
-        let task_id_str = req.parts.task_id.to_string();
+        let task_id_str = req
+            .ctx()
+            .task_id()
+            .map(ToString::to_string)
+            .unwrap_or_default();
         // Capture le kind/host du job avant que `req` soit consommé, pour
         // pouvoir recréer son snapshot de progression s'il a été perdu.
         let (kind, host) = req.args.to_job_kind();
@@ -91,7 +96,7 @@ where
     F: Future<Output = Result<R, E>> + Send + 'static,
     R: Send + 'static,
 
-    E: std::error::Error + Send + Sync + 'static,
+    E: Display + Send + Sync + 'static,
 {
     // Publie Started avant d'exécuter le handler. Dans l'immense majorité
     // des cas, le snapshot créé à l'enfilement (Producers::create_job_best_effort)

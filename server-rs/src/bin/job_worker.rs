@@ -1,20 +1,21 @@
 //! Job Worker Binary: lance les 4 workers (backup, interactive, maintenance, archive)
 
-use apalis::{
-    layers::{retry::RetryPolicy, tracing::TraceLayer},
-    prelude::*,
-};
+use apalis::{layers::tracing::TraceLayer, prelude::*};
 use color_eyre::eyre::Result;
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 use tracing::{error, info};
 use woodstock::config::Configuration;
 use woodstock_server_rs::{
     jobs::{
-        config::JobWorkerConfig, layers::job_log::JobLogLayer, state::ApiWorkerState, types::*,
-        workers::*,
+        config::JobWorkerConfig, layers::job_log::JobLogLayer, state::ApiWorkerState,
+        storage::worker_builder, types::*, workers::*,
     },
     logger::init_job_worker_logging,
 };
+
+/// Pause before restarting a failed worker, so an unreachable Redis does not
+/// turn into a busy loop.
+const WORKER_RESTART_DELAY: Duration = Duration::from_secs(5);
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -59,59 +60,58 @@ async fn main() -> Result<()> {
     monitor = monitor.register({
         let storage = state.apalis_redis_storage.backup_storage.clone();
         let execs = executors.clone();
-        WorkerBuilder::new("backup-worker")
-            .data(state.clone())
-            .retry(RetryPolicy::retries(3))
-            .catch_panic()
-            .concurrency(backup_concurrency)
-            .layer(
-                woodstock_server_rs::jobs::layers::progress::ProgressLayer::new(
-                    state.progress_publisher.clone(),
-                ),
-            )
-            .layer(TraceLayer::new())
-            .backend(storage)
-            .build_fn(
-                move |job: BackupQueueJob,
-                      task_id: TaskId,
-                      state: Data<Arc<ApiWorkerState>>,
-                      attempt: Attempt| {
-                    let e = execs.clone();
-                    async move {
-                        let res = match job {
-                            BackupQueueJob::Save(data) => {
-                                e.handle_backup(task_id, state, data, attempt).await
-                            }
-                            BackupQueueJob::Remove(data) => {
-                                e.handle_remove(task_id, state, data, attempt).await
-                            }
-                        };
-                        res.map_err(|err| {
-                            apalis::prelude::Error::from(
-                                Box::<dyn std::error::Error + Send + Sync>::from(err),
-                            )
-                        })
-                    }
-                },
-            )
+        let state = state.clone();
+        move |_restarts| {
+            let execs = execs.clone();
+            worker_builder("backup-worker", storage.clone(), backup_concurrency)
+                .data(state.clone())
+                .layer(
+                    woodstock_server_rs::jobs::layers::progress::ProgressLayer::new(
+                        state.progress_publisher.clone(),
+                    ),
+                )
+                .layer(TraceLayer::new())
+                .build(
+                    move |job: BackupQueueJob,
+                          task_id: TaskId,
+                          state: Data<Arc<ApiWorkerState>>,
+                          attempt: Attempt| {
+                        let e = execs.clone();
+                        async move {
+                            let res = match job {
+                                BackupQueueJob::Save(data) => {
+                                    e.handle_backup(task_id, state, data, attempt).await
+                                }
+                                BackupQueueJob::Remove(data) => {
+                                    e.handle_remove(task_id, state, data, attempt).await
+                                }
+                            };
+                            res.map_err(BoxDynError::from)
+                        }
+                    },
+                )
+        }
     });
     // interactive (restore)
     monitor = monitor.register({
         let storage = state.apalis_redis_storage.interactive_storage.clone();
         let execs = executors.clone();
-        WorkerBuilder::new("interactive-worker")
+        let state = state.clone();
+        move |_restarts| {
+            let execs = execs.clone();
+            worker_builder(
+                "interactive-worker",
+                storage.clone(),
+                worker_cfg.restore_concurrency,
+            )
             .data(state.clone())
-            .retry(RetryPolicy::retries(3))
-            .catch_panic()
-            .concurrency(worker_cfg.restore_concurrency)
             .layer(
                 woodstock_server_rs::jobs::layers::progress::ProgressLayer::new(
                     state.progress_publisher.clone(),
                 ),
             )
             .layer(TraceLayer::new())
-            .backend(storage)
-            .build_fn(
+            .build(
                 move |job: RestoreJobData,
                       task_id: TaskId,
                       state: Data<Arc<ApiWorkerState>>,
@@ -120,34 +120,32 @@ async fn main() -> Result<()> {
                     async move {
                         e.handle_restore(task_id, state, job, attempt)
                             .await
-                            .map_err(|err| {
-                                apalis::prelude::Error::from(Box::<
-                                    dyn std::error::Error + Send + Sync,
-                                >::from(
-                                    err
-                                ))
-                            })
+                            .map_err(BoxDynError::from)
                     }
                 },
             )
+        }
     });
     // maintenance
     monitor = monitor.register({
         let storage = state.apalis_redis_storage.maintenance_storage.clone();
         let execs = executors.clone();
-        WorkerBuilder::new("maintenance-worker")
+        let state = state.clone();
+        move |_restarts| {
+            let execs = execs.clone();
+            worker_builder(
+                "maintenance-worker",
+                storage.clone(),
+                worker_cfg.maintenance_concurrency,
+            )
             .data(state.clone())
-            .retry(RetryPolicy::retries(3))
-            .catch_panic()
-            .concurrency(worker_cfg.maintenance_concurrency)
             .layer(
                 woodstock_server_rs::jobs::layers::progress::ProgressLayer::new(
                     state.progress_publisher.clone(),
                 ),
             )
             .layer(TraceLayer::new())
-            .backend(storage)
-            .build_fn(
+            .build(
                 move |job: MaintenanceJobData,
                       task_id: TaskId,
                       state: Data<Arc<ApiWorkerState>>,
@@ -163,33 +161,33 @@ async fn main() -> Result<()> {
                             }
                             MaintenanceJobData::Stats(_) => e.handle_stats(state, attempt).await,
                         };
-                        res.map_err(|err| {
-                            apalis::prelude::Error::from(
-                                Box::<dyn std::error::Error + Send + Sync>::from(err),
-                            )
-                        })
+                        res.map_err(BoxDynError::from)
                     }
                 },
             )
+        }
     });
 
     // archive
     monitor = monitor.register({
         let storage = state.apalis_redis_storage.archive_storage.clone();
         let execs = executors.clone();
-        WorkerBuilder::new("archive-worker")
+        let state = state.clone();
+        move |_restarts| {
+            let execs = execs.clone();
+            worker_builder(
+                "archive-worker",
+                storage.clone(),
+                worker_cfg.archive_concurrency,
+            )
             .data(state.clone())
-            .retry(RetryPolicy::retries(3))
-            .catch_panic()
-            .concurrency(worker_cfg.archive_concurrency)
             .layer(
                 woodstock_server_rs::jobs::layers::progress::ProgressLayer::new(
                     state.progress_publisher.clone(),
                 ),
             )
             .layer(TraceLayer::new())
-            .backend(storage)
-            .build_fn(
+            .build(
                 move |job: ArchiveJobData,
                       task_id: TaskId,
                       state: Data<Arc<ApiWorkerState>>,
@@ -201,23 +199,28 @@ async fn main() -> Result<()> {
                                 e.handle_archive_run(task_id, state, data, attempt).await
                             }
                         };
-                        res.map_err(|err| {
-                            apalis::prelude::Error::from(
-                                Box::<dyn std::error::Error + Send + Sync>::from(err),
-                            )
-                        })
+                        res.map_err(BoxDynError::from)
                     }
                 },
             )
+        }
     });
 
     monitor
         // .shutdown_timeout(Duration::from_secs(5))
-        .on_event(|e| match e.inner() {
-            apalis::prelude::Event::Error(err) => {
-                error!(worker = %e.id().name(), error = %err, "Apalis worker event")
+        // A worker stops on its first Redis error: start it again rather than
+        // leaving its queue without a consumer.
+        .should_restart(|worker, error| {
+            error!(worker = %worker.name(), error = %error, "Apalis worker failed, restarting");
+            std::thread::sleep(WORKER_RESTART_DELAY);
+            true
+        })
+        .on_event(|worker, event| match event {
+            Event::Error(err) => {
+                error!(worker = %worker.name(), error = %err, "Apalis worker event")
             }
-            _ => info!("Event: {e}"),
+            Event::HeartBeat => {}
+            _ => info!(worker = %worker.name(), "Event: {event}"),
         })
         .run()
         // .run_with_signal(async {

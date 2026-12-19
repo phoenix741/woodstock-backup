@@ -2,8 +2,10 @@
 
 use std::sync::Arc;
 
-use apalis::prelude::*;
 use apalis_redis::RedisStorage;
+use eyre::Result;
+
+use crate::jobs::storage::enqueue;
 use chrono::Local;
 use tracing::{debug, instrument, warn};
 use uuid::Uuid;
@@ -61,7 +63,7 @@ impl Producers {
         &mut self,
         host: &str,
         force: bool,
-    ) -> Result<Option<String>, Error> {
+    ) -> Result<Option<String>> {
         // Clé d'unicité identique à TS
         let key = backup_unique_key(host);
         // Fenêtre de 30 secondes pour éviter le rebond
@@ -82,14 +84,10 @@ impl Producers {
                         .await
                 }
             })
-            .await
-            .map_err(|e| Error::from(Box::<dyn std::error::Error + Send + Sync>::from(e)))?;
+            .await?;
 
         if ok.is_some() {
-            let config =
-                self.hosts.get_host(host).await.map_err(|e| {
-                    Error::from(Box::<dyn std::error::Error + Send + Sync>::from(e))
-                })?;
+            let config = self.hosts.get_host(host).await?;
             let (next_number, previous_id) = match self.backups.get_last_backup(&host).await {
                 Some(last) => (last.number + 1, Some(last.id)),
                 None => (0, None),
@@ -106,20 +104,13 @@ impl Producers {
                 force,
             };
             let data = BackupQueueJob::Save(backup_job_data.clone());
-            let parts =
-                self.backup_storage.push(data).await.map_err(|e| {
-                    Error::from(Box::<dyn std::error::Error + Send + Sync>::from(e))
-                })?;
+            let id = enqueue(&mut self.backup_storage, data).await?;
 
             self.progress_publisher
-                .create_job_best_effort(
-                    &parts.task_id.to_string(),
-                    JobKind::with_backup(backup_job_data),
-                    Some(&host),
-                )
+                .create_job_best_effort(&id, JobKind::with_backup(backup_job_data), Some(&host))
                 .await;
 
-            Ok(Some(parts.task_id.to_string()))
+            Ok(Some(id))
         } else if retries == 0 {
             // Genuine contention: the dedup key was already held on our very first attempt —
             // an equivalent job was legitimately enqueued recently by someone else.
@@ -147,7 +138,7 @@ impl Producers {
         host: &str,
         backup_id: Uuid,
         backup_number: usize,
-    ) -> Result<String, Error> {
+    ) -> Result<String> {
         let remove_job_data = RemoveJobData {
             host: host.to_string(),
             id: backup_id,
@@ -155,114 +146,74 @@ impl Producers {
             ..Default::default()
         };
         let data = BackupQueueJob::Remove(remove_job_data.clone());
-        let parts = self
-            .backup_storage
-            .push(data)
-            .await
-            .map_err(|e| Error::from(Box::<dyn std::error::Error + Send + Sync>::from(e)))?;
+        let id = enqueue(&mut self.backup_storage, data).await?;
 
         self.progress_publisher
-            .create_job_best_effort(
-                &parts.task_id.to_string(),
-                JobKind::with_remove(remove_job_data),
-                Some(&host),
-            )
+            .create_job_best_effort(&id, JobKind::with_remove(remove_job_data), Some(&host))
             .await;
 
-        Ok(parts.task_id.to_string())
+        Ok(id)
     }
 
     /// Enqueue un job de restauration (interactive)
     #[instrument(skip(self, job))]
-    pub async fn enqueue_restore(&mut self, job: RestoreJobData) -> Result<String, Error> {
-        let parts = self
-            .interactive_storage
-            .push(job.clone())
-            .await
-            .map_err(|e| Error::from(Box::<dyn std::error::Error + Send + Sync>::from(e)))?;
+    pub async fn enqueue_restore(&mut self, job: RestoreJobData) -> Result<String> {
+        let id = enqueue(&mut self.interactive_storage, job.clone()).await?;
 
         self.progress_publisher
-            .create_job_best_effort(
-                &parts.task_id.to_string(),
-                JobKind::with_restore(job.clone()),
-                Some(&job.host),
-            )
+            .create_job_best_effort(&id, JobKind::with_restore(job.clone()), Some(&job.host))
             .await;
 
-        Ok(parts.task_id.to_string())
+        Ok(id)
     }
 
     /// Enqueue un job fsck (vérification de pool)
     #[instrument(skip(self))]
-    pub async fn enqueue_fsck(
-        &mut self,
-        dry_run: bool,
-        verify_chunks: bool,
-    ) -> Result<String, Error> {
+    pub async fn enqueue_fsck(&mut self, dry_run: bool, verify_chunks: bool) -> Result<String> {
         let fsck_job_data = FsckJobData {
             dry_run,
             verify_chunks,
         };
         let data = MaintenanceJobData::Fsck(fsck_job_data.clone());
-        let parts = self
-            .maintenance_storage
-            .push(data)
-            .await
-            .map_err(|e| Error::from(Box::<dyn std::error::Error + Send + Sync>::from(e)))?;
+        let id = enqueue(&mut self.maintenance_storage, data).await?;
 
         self.progress_publisher
-            .create_job_best_effort(
-                &parts.task_id.to_string(),
-                JobKind::with_fsck(fsck_job_data),
-                None,
-            )
+            .create_job_best_effort(&id, JobKind::with_fsck(fsck_job_data), None)
             .await;
 
-        Ok(parts.task_id.to_string())
+        Ok(id)
     }
 
     /// Enqueue un job de stats (interactive queue ou maintenance selon TS). Ici maintenance.
     #[instrument(skip(self))]
-    pub async fn enqueue_stats(&mut self) -> Result<String, Error> {
+    pub async fn enqueue_stats(&mut self) -> Result<String> {
         let stats_job_data = StatsJobData::default();
         let data = MaintenanceJobData::Stats(stats_job_data.clone());
-        let parts = self
-            .maintenance_storage
-            .push(data)
-            .await
-            .map_err(|e| Error::from(Box::<dyn std::error::Error + Send + Sync>::from(e)))?;
+        let id = enqueue(&mut self.maintenance_storage, data).await?;
 
         self.progress_publisher
-            .create_job_best_effort(
-                &parts.task_id.to_string(),
-                JobKind::with_stats(stats_job_data),
-                None,
-            )
+            .create_job_best_effort(&id, JobKind::with_stats(stats_job_data), None)
             .await;
 
-        Ok(parts.task_id.to_string())
+        Ok(id)
     }
 
     /// Enqueue un job de cleanup_refcnt (maintenance)
     #[instrument(skip(self))]
-    pub async fn enqueue_cleanup_refcnt(&mut self) -> Result<String, Error> {
+    pub async fn enqueue_cleanup_refcnt(&mut self) -> Result<String> {
         let cleanup_refcnt_job_data = CleanupRefcntJobData::default();
         let data = MaintenanceJobData::CleanupRefcnt(cleanup_refcnt_job_data.clone());
-        let parts = self
-            .maintenance_storage
-            .push(data)
-            .await
-            .map_err(|e| Error::from(Box::<dyn std::error::Error + Send + Sync>::from(e)))?;
+        let id = enqueue(&mut self.maintenance_storage, data).await?;
 
         self.progress_publisher
             .create_job_best_effort(
-                &parts.task_id.to_string(),
+                &id,
                 JobKind::with_cleanup_refcnt(cleanup_refcnt_job_data),
                 None,
             )
             .await;
 
-        Ok(parts.task_id.to_string())
+        Ok(id)
     }
 
     /// Enqueue un job d'archivage pour un (profil, hôte) donné.
@@ -282,7 +233,7 @@ impl Producers {
         &mut self,
         profile_name: &str,
         hostnames: Vec<String>,
-    ) -> Result<Option<String>, Error> {
+    ) -> Result<Option<String>> {
         if hostnames.is_empty() {
             return Ok(None);
         }
@@ -292,24 +243,16 @@ impl Producers {
             hostnames,
         };
         let data = ArchiveJobData::Run(archive_job_data.clone());
-        let parts = self
-            .archive_storage
-            .push(data)
-            .await
-            .map_err(|e| Error::from(Box::<dyn std::error::Error + Send + Sync>::from(e)))?;
+        let id = enqueue(&mut self.archive_storage, data).await?;
 
         // No single `host` — this job spans every host in `hostnames`. The
         // host currently being archived is reported through the progress
         // payload's `current_host` instead as the run advances.
         self.progress_publisher
-            .create_job_best_effort(
-                &parts.task_id.to_string(),
-                JobKind::with_archive(archive_job_data),
-                None,
-            )
+            .create_job_best_effort(&id, JobKind::with_archive(archive_job_data), None)
             .await;
 
-        Ok(Some(parts.task_id.to_string()))
+        Ok(Some(id))
     }
 
     /// Résout la sélection de machines d'un profil d'archivage et enqueue un
@@ -324,24 +267,14 @@ impl Producers {
         &mut self,
         archiving: &ArchivingConfig,
         profile_name: &str,
-    ) -> Result<Vec<String>, Error> {
-        let profile = archiving
-            .get_profile(profile_name)
-            .await
-            .map_err(|e| Error::from(Box::<dyn std::error::Error + Send + Sync>::from(e)))?;
+    ) -> Result<Vec<String>> {
+        let profile = archiving.get_profile(profile_name).await?;
         let Some(profile) = profile else {
             return Ok(Vec::new());
         };
 
-        let all_hosts = self
-            .hosts
-            .list_hosts()
-            .await
-            .map_err(|e| Error::from(Box::<dyn std::error::Error + Send + Sync>::from(e)))?;
-        let hosts = profile
-            .host_selection
-            .resolve(&all_hosts)
-            .map_err(|e| Error::from(Box::<dyn std::error::Error + Send + Sync>::from(e)))?;
+        let all_hosts = self.hosts.list_hosts().await?;
+        let hosts = profile.host_selection.resolve(&all_hosts)?;
 
         Ok(self
             .enqueue_archive_run(profile_name, hosts)
@@ -361,7 +294,7 @@ impl Producers {
         &mut self,
         host: &str,
         exclude_id: Option<Uuid>,
-    ) -> Result<usize, Error> {
+    ) -> Result<usize> {
         let backups = self.backups.get_backups(host).await;
 
         // Re-enqueue any backup already stuck in a Removing state (interrupted
@@ -382,12 +315,7 @@ impl Producers {
         )
         .await;
 
-        let policy = self
-            .hosts
-            .get_schedule(host)
-            .await
-            .map_err(|e| Error::from(Box::<dyn std::error::Error + Send + Sync>::from(e)))?
-            .backup_to_keep;
+        let policy = self.hosts.get_schedule(host).await?.backup_to_keep;
 
         let Some(policy) = policy else {
             return Ok(stuck_count);
@@ -441,18 +369,11 @@ pub(crate) async fn enqueue_retention_removals(
             ..Default::default()
         };
 
-        match storage
-            .push(BackupQueueJob::Remove(remove_data.clone()))
-            .await
-        {
-            Ok(parts) => {
+        match enqueue(storage, BackupQueueJob::Remove(remove_data.clone())).await {
+            Ok(id) => {
                 if let Some(publi) = progress {
                     let _ = publi
-                        .create_job(
-                            &parts.task_id.to_string(),
-                            JobKind::with_remove(remove_data),
-                            Some(host),
-                        )
+                        .create_job(&id, JobKind::with_remove(remove_data), Some(host))
                         .await;
                 }
                 enqueued += 1;

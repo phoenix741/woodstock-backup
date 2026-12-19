@@ -119,9 +119,10 @@ redis = { workspace = true, features = [
 ] }
 
 # Job queue (Apalis)
-apalis = { version = "0.7", features = ["limit", "catch-panic", "retry"] }
-apalis-redis = "0.7"
-apalis-cron = "0.7"
+apalis = { version = "1.5", features = ["limit", "catch-panic", "retry"] }
+apalis-redis = "1.4"
+# Job ids: apalis-redis expects ULIDs.
+ulid = "3.0"
 
 # Serialization
 serde = { workspace = true }

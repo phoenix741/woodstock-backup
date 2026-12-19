@@ -155,64 +155,68 @@ checksum = "2cb931c189b85683d69a5cfad41d4d418671e1ac413dd209f3f2fc31e3cfd902"
 
 [[package]]
 name = "apalis"
-version = "0.7.4"
+version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "504d52557a16b7b202941660f339c9182910d498cac40f93d15f6b31e6bef290"
+checksum = "5d761dedb4a6ebd8f78249d583f78d08476d4adc601f5698ebdfe621edff4734"
 dependencies = [
  "apalis-core",
- "futures",
- "pin-project-lite",
+ "futures-util",
+ "pin-project",
  "serde",
  "thiserror 2.0.21",
  "tower",
  "tracing",
- "tracing-futures",
+]
+
+[[package]]
+name = "apalis-codec"
+version = "1.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "43b5ebc6a2f5731ca7004e5a62baa57549571ac17955800c71ee62cad23638cb"
+dependencies = [
+ "apalis-core",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
 name = "apalis-core"
-version = "0.7.4"
+version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3948d2051795c769e6a44a46549879af39d5e8e4fb113e0011cf99f7cd21b657"
+checksum = "02220ea78f2082ab7207762bf384c4ff2e0b2bf5468d4bf61d142e5923942e2a"
 dependencies = [
- "futures",
+ "futures-channel",
+ "futures-core",
+ "futures-sink",
  "futures-timer",
- "pin-project-lite",
+ "futures-util",
+ "pin-project",
+ "rand 0.10.5",
  "serde",
- "serde_json",
  "thiserror 2.0.21",
- "tower",
+ "tower-layer",
+ "tower-service",
+ "tracing",
  "ulid",
-]
-
-[[package]]
-name = "apalis-cron"
-version = "0.7.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "82ce16ed2870e0226b02b242ef7b552f015ee9592bb797c20b32fb37bd796e2d"
-dependencies = [
- "apalis-core",
- "async-stream",
- "chrono",
- "cron",
- "futures",
- "tower",
+ "uuid",
 ]
 
 [[package]]
 name = "apalis-redis"
-version = "0.7.4"
+version = "1.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "871367e3dfff2accda824ccc6e4f46f8f155c865065a450c466a7f2835541d55"
+checksum = "1646ef341be0bb9806fe4226de2cf171334f12e003235471fffd9671287b7224"
 dependencies = [
+ "apalis-codec",
  "apalis-core",
- "chrono",
  "futures",
- "log",
- "redis",
+ "redis 1.8.5",
  "serde",
+ "serde_json",
  "thiserror 2.0.21",
  "tokio",
+ "tracing",
+ "ulid",
 ]
 
 [[package]]
@@ -241,6 +245,12 @@ checksum = "84a22b5d51209f6de83d37a0b33d320acb8da88823e42a94c075140708f032a5"
 dependencies = [
  "rustversion",
 ]
+
+[[package]]
+name = "arcstr"
+version = "1.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "03918c3dbd7701a85c6b9887732e2921175f26c350b4563841d0958c21d57e6d"
 
 [[package]]
 name = "arraydeque"
@@ -4583,6 +4593,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "redis"
+version = "1.8.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "83cab959dede97fd49a1b0bdceb5cecede918c8ae4d64f1002a85d9d7e37555d"
+dependencies = [
+ "arc-swap",
+ "arcstr",
+ "async-lock",
+ "backon",
+ "bytes",
+ "cfg-if",
+ "combine",
+ "futures-channel",
+ "futures-util",
+ "itoa",
+ "percent-encoding",
+ "pin-project-lite",
+ "ryu",
+ "sha1_smol",
+ "socket2",
+ "tokio",
+ "tokio-util",
+ "url",
+ "xxhash-rust",
+]
+
+[[package]]
 name = "redox_syscall"
 version = "0.5.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6301,11 +6338,13 @@ checksum = "8f20bdbfc9915686faa18fb5bbe8b4552778505defbf9f12289beefbc44092a6"
 
 [[package]]
 name = "ulid"
-version = "1.2.1"
+version = "3.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "470dbf6591da1b39d43c14523b2b469c86879a53e8b758c8e090a470fe7b1fbe"
+checksum = "947dde63b6d514cc5e044edad4e0ca7261afd1099d16c83d942cb2b2f348689c"
 dependencies = [
- "rand 0.9.5",
+ "rand 0.10.5",
+ "serde",
+ "uuid",
  "web-time",
 ]
 
@@ -6451,6 +6490,7 @@ dependencies = [
  "js-sys",
  "rand 0.10.5",
  "serde_core",
+ "sha1_smol",
  "wasm-bindgen",
 ]
 
@@ -7059,7 +7099,7 @@ dependencies = [
  "libc",
  "lru 0.18.5",
  "rand 0.10.5",
- "redis",
+ "redis 0.32.7",
  "serde",
  "serde_json",
  "tokio",
@@ -7150,7 +7190,7 @@ dependencies = [
  "prost-build",
  "rand 0.10.5",
  "rayon",
- "redis",
+ "redis 0.32.7",
  "reflink-copy",
  "ring",
  "rsa",
@@ -7183,7 +7223,6 @@ name = "woodstock-server-rs"
 version = "2.1.0-alpha.20"
 dependencies = [
  "apalis",
- "apalis-cron",
  "apalis-redis",
  "async-graphql",
  "async-graphql-axum",
@@ -7205,7 +7244,7 @@ dependencies = [
  "prometheus",
  "rand 0.10.5",
  "rcgen",
- "redis",
+ "redis 0.32.7",
  "reqwest 0.13.5",
  "rustls",
  "rustls-pemfile",
@@ -7225,6 +7264,7 @@ dependencies = [
  "tracing",
  "tracing-appender",
  "tracing-subscriber",
+ "ulid",
  "utoipa",
  "utoipa-swagger-ui",
  "uuid",
@@ -7291,6 +7331,12 @@ dependencies = [
  "libc",
  "rustix",
 ]
+
+[[package]]
+name = "xxhash-rust"
+version = "0.8.21"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "40de123dbb523ebcc00d61ec01840ad192578afc378d859f3429caa38308fad5"
 
 [[package]]
 name = "yaml-rust2"

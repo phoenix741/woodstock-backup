@@ -31,5 +31,5 @@ pub use certificate::CertificateService;
 pub use files::FilesService;
 pub use hosts::HostsService;
 pub use metrics::MetricsService;
-pub use queue::{JobStatus, QueueService, QueueStats};
+pub use queue::{JobStatus, QueueService};
 pub use server::{LogFileStream, ServerInfo, ServerService};
