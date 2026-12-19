@@ -4,8 +4,7 @@ use jsonwebtoken::{
 };
 use rsa::{
     pkcs8::{EncodePrivateKey, EncodePublicKey, LineEnding},
-    rand_core::OsRng,
-    RsaPrivateKey, RsaPublicKey,
+    PrivateKey, PublicKey,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -65,10 +64,10 @@ pub fn generate_rsa_key<P: AsRef<Path>>(certificate_path: P) -> Result<()> {
         debug!("RSA key pair already exists");
         return Ok(());
     }
-    let mut rng = OsRng;
+    let mut rng = rand::rng();
     let bits = 2048;
-    let private_key = RsaPrivateKey::new(&mut rng, bits)?;
-    let public_key = RsaPublicKey::from(&private_key);
+    let private_key = PrivateKey::new(&mut rng, bits)?;
+    let public_key = PublicKey::from(&private_key);
 
     private_key.write_pkcs8_pem_file(private_key_path, LineEnding::LF)?;
     public_key.write_public_key_pem_file(public_key_path, LineEnding::LF)?;
@@ -201,4 +200,25 @@ pub fn verify_authentification_token(
     debug!("Authentification token for host {host} is valid");
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_token_signed_with_a_generated_key_is_accepted_for_that_host_only() {
+        let directory = tempfile::tempdir().unwrap();
+        generate_rsa_key(directory.path()).unwrap();
+
+        let token = create_authentification_token(directory.path(), "host", "secret")
+            .await
+            .unwrap();
+
+        verify_authentification_token(directory.path(), "host", &token, "secret").unwrap();
+        assert!(
+            verify_authentification_token(directory.path(), "other", &token, "secret").is_err()
+        );
+        assert!(verify_authentification_token(directory.path(), "host", &token, "wrong").is_err());
+    }
 }

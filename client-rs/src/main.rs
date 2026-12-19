@@ -136,7 +136,7 @@ async fn start_client(
     info!("All certificates loaded successfully");
 
     let addr = config.bind.parse()?;
-    let woodstock_client = WoodstockClient::new(std::path::Path::new(&config_path), &config);
+    let woodstock_client = WoodstockClient::new(std::path::Path::new(&config_path), &config)?;
     let fs_accessor_shutdown = woodstock_client.fs_accessor();
 
     let identity = Identity::from_pem(public_key, private_key);

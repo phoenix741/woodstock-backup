@@ -54,14 +54,14 @@ redis = { workspace = true, features = [
   "tokio-comp",
   "streams",
 ] }
-rsa = "^0.9"
+rsa = "^0.10"
 serde = { workspace = true }
 serde_json = { workspace = true }
 serde_path_serializer = "^1.0"
 serde_with = { version = "^3.25", features = ["hex", "base64"] }
 serde_yaml_ng = { workspace = true }
 sha2 = { workspace = true }
-sha3 = { workspace = true, features = ["asm"] }
+sha3 = { workspace = true }
 blake3 = { workspace = true, features = ["rayon", "mmap"] }
 tempfile = { workspace = true }
 tokio = { workspace = true }

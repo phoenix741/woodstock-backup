@@ -60,9 +60,11 @@ impl WoodstockClient {
     /// # Returns
     ///
     /// A new instance of `WoodstockClient`.
-    #[must_use]
-    pub fn new(certificate_path: &Path, config: &ClientConfig) -> Self {
-        let authentification_service = AuthService::new(certificate_path, config);
+    /// # Errors
+    ///
+    /// Fails if the configured `secret` cannot sign session tokens.
+    pub fn new(certificate_path: &Path, config: &ClientConfig) -> eyre::Result<Self> {
+        let authentification_service = AuthService::new(certificate_path, config)?;
 
         if config.acl && !woodstock::utils::restore_metadata::acl::SUPPORTED {
             tracing::warn!(
@@ -77,7 +79,7 @@ impl WoodstockClient {
             );
         }
 
-        Self {
+        Ok(Self {
             hostname: config.hostname.clone(),
             authentification_service: Arc::new(RwLock::new(authentification_service)),
             create_manifest_options: CreateManifestOptions {
@@ -86,7 +88,7 @@ impl WoodstockClient {
             },
             fs_accessor: Arc::new(RwLock::new(FileSystemAccessor::new())),
             snapshot_enabled: config.snapshot,
-        }
+        })
     }
 
     /// Returns a cloned reference to the shared filesystem accessor.
