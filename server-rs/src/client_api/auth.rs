@@ -17,7 +17,7 @@ use axum::{
     response::Response,
     Extension,
 };
-use axum_server::{accept::Accept, tls_rustls::RustlsAcceptor};
+use axum_server::{accept::Accept, tls::TlsService, tls_rustls::RustlsAcceptor};
 use futures_util::future::BoxFuture;
 use rustls::pki_types::CertificateDer;
 use std::io;
@@ -88,7 +88,7 @@ where
     S: Send + 'static,
 {
     type Stream = TlsStream<I>;
-    type Service = AddExtension<S, TlsData>;
+    type Service = AddExtension<TlsService<S>, TlsData>;
     type Future = BoxFuture<'static, io::Result<(Self::Stream, Self::Service)>>;
 
     fn accept(&self, stream: I, service: S) -> Self::Future {

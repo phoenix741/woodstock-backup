@@ -94,7 +94,7 @@ tower-http = { version = "0.7", features = [
 ] }
 
 # TLS/HTTPS support
-axum-server = { version = "0.8", features = ["tls-rustls-no-provider"] }
+axum-server = { version = "0.9", features = ["tls-rustls-no-provider"] }
 rustls = { workspace = true }
 rustls-pemfile = "2.2"
 tokio-rustls = { version = "0.26", default-features = false, features = [
@@ -161,8 +161,8 @@ openidconnect = { version = "4.1", default-features = false, features = [
 
 # Archive generation
 # Tests use sync zip reader (zip), runtime uses async_zip
-zip = { version = "^8.6", features = ["deflate"] }
-async_zip = { version = "0.0.18", features = ["deflate", "tokio"] }
+zip = { version = "^9.10", features = ["deflate"] }
+async_zip = { version = "0.0.19", features = ["deflate", "tokio"] }
 tokio-util = { workspace = true, features = ["io", "io-util"] }
 tokio-stream = { workspace = true }
 async-stream = { workspace = true }
@@ -188,8 +188,8 @@ rand = { workspace = true }
 woodstock-rs = { workspace = true, features = ["acl", "xattr"] }
 
 # OpenAPI/Swagger documentation
-utoipa = { version = "5.5", features = ["axum_extras", "chrono", "uuid"] }
-utoipa-swagger-ui = { version = "9.0", features = ["axum", "vendored"] }
+utoipa = { version = "6.0", features = ["axum_extras", "chrono", "uuid"] }
+utoipa-swagger-ui = { version = "10.0", features = ["axum", "vendored"] }
 
 # Prometheus metrics
 prometheus = "0.14"
