@@ -132,7 +132,7 @@ serde_yaml_ng = { workspace = true }
 validator = { version = "0.21", features = ["derive"] }
 
 # Configuration
-config = "0.15.19"
+config = "0.15.27"
 
 # Logging and tracing
 tracing = "0.1"
@@ -142,7 +142,7 @@ tracing-appender = "0.2"
 # Error handling
 eyre = { workspace = true }
 color-eyre = { workspace = true }
-thiserror = "2.0.18"
+thiserror = "2.0.21"
 
 # HTTP client
 reqwest = { workspace = true, default-features = false, features = [
@@ -154,14 +154,14 @@ reqwest = { workspace = true, default-features = false, features = [
 # token signature/claims verification (iss/aud/exp/nonce) all delegated to
 # this crate, none of it hand-rolled. Bundles its own reqwest (isolated from
 # the workspace's reqwest above, different major version, no interaction).
-openidconnect = { version = "4.0", default-features = false, features = [
+openidconnect = { version = "4.1", default-features = false, features = [
   "reqwest",
   "rustls-tls",
 ] }
 
 # Archive generation
 # Tests use sync zip reader (zip), runtime uses async_zip
-zip = { version = "^8.2", features = ["deflate"] }
+zip = { version = "^8.6", features = ["deflate"] }
 async_zip = { version = "0.0.18", features = ["deflate", "tokio"] }
 tokio-util = { workspace = true, features = ["io", "io-util"] }
 tokio-stream = { workspace = true }
@@ -188,7 +188,7 @@ rand = { workspace = true }
 woodstock-rs = { workspace = true, features = ["acl", "xattr"] }
 
 # OpenAPI/Swagger documentation
-utoipa = { version = "5.4", features = ["axum_extras", "chrono", "uuid"] }
+utoipa = { version = "5.5", features = ["axum_extras", "chrono", "uuid"] }
 utoipa-swagger-ui = { version = "9.0", features = ["axum", "vendored"] }
 
 # Prometheus metrics
@@ -201,4 +201,4 @@ hostname = { workspace = true }
 sysinfo = { workspace = true }
 
 [dev-dependencies]
-tempfile = "3.26"
+tempfile = "3.27"
