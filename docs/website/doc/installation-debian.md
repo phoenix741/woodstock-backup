@@ -6,7 +6,7 @@ This guide describes how to install Woodstock Backup server on a Debian/Ubuntu s
 
 - Debian 13 (Trixie) or Ubuntu 24.04 LTS
 - `root` or `sudo` access
-- **Valkey** (or Redis) installed and running
+- **Valkey 9.0 or later**, or **Redis 7.4 or later**, installed and running (see [step 3](#_3-install-valkey-or-redis-if-needed))
 - Sufficient disk space for backups
 
 ## 1. Configure the Gitea Repository
@@ -41,22 +41,32 @@ This installs:
 - System user `woodstock` (dedicated UID, non-root)
 - Data directory `/var/lib/woodstock/` with full structure
 
-## 3. Install Valkey (if needed)
+## 3. Install Valkey or Redis (if needed)
 
-Woodstock server requires **Valkey** (Redis-compatible) for job queue and distributed locks:
+Woodstock server requires **Valkey 9.0+** or **Redis 7.4+** for its job queue and distributed locks. The minimum comes from hash-field expiration (`HEXPIRE`), which Valkey 8 and Redis 7.0 do not have.
+
+The `.deb` package declares this requirement, so `apt` picks whichever one is available in your release:
+
+| Debian release | Valkey in the archive | Redis in the archive | What `apt` installs |
+|---|---|---|---|
+| 13 (Trixie) | 8.1 (too old) | 8.0 | `redis-server` |
+| 14 and later | 9.x | 8.x | `valkey-server` |
 
 ```bash
-# On Debian Bookworm
-apt-get install valkey
+# Debian 14 and later
+apt-get install valkey-server
 systemctl enable --now valkey-server
 ```
 
-Or with Redis:
-
 ```bash
+# Debian 13 (Trixie)
 apt-get install redis-server
 systemctl enable --now redis-server
 ```
+
+::: warning
+Debian 12 (Bookworm) and Ubuntu releases that only ship Valkey 8 or Redis 7.0 are not supported with the distribution packages. Run Valkey 9 elsewhere (for example the `valkey/valkey:9-alpine` container) and point `REDIS_HOST` at it.
+:::
 
 ## 4. Configure the Server
 

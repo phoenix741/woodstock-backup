@@ -10,7 +10,7 @@ This package provides all four server components:
   - job_worker: Asynchronous backup/restore/maintenance worker
   - scheduler: Cron-based job scheduler
 
-Requires Valkey (Redis-compatible) to be installed and running.
+Requires Valkey 9.0 or later (Redis-compatible) to be installed and running.
 EOD
 maintainer: ulrich.vdh@gmail.com
 www: https://woodstock.shadoware.org/
@@ -20,7 +20,7 @@ licenselogic: single
 licenses: [MIT]
 
 deps: {
-  valkey: {origin: "databases/valkey", version: "8"}
+  valkey: {origin: "databases/valkey", version: "9.0"}
 }
 
 options: {}

@@ -12,7 +12,10 @@ license-file = ["../LICENSE", "0"]
 maintainer-scripts = "debian/"
 # `valkey` is a source package only; the binary package is `valkey-server`.
 # With the old name the alternative always fell through to redis-server.
-depends = "$auto, valkey-server | redis-server, ca-certificates"
+# The scheduler's host resolver needs HEXPIRE (hash-field expiration): Valkey >= 9.0
+# or Redis >= 7.4 (epoch 5: in Debian). Debian 13 only ships Valkey 8.1, so apt
+# falls through to redis-server 8.0 there; Debian 14 and later get Valkey 9.
+depends = "$auto, valkey-server (>= 9.0) | redis-server (>= 5:7.4), ca-certificates"
 conf-files = ["/etc/woodstock/server.env"]
 systemd-units = [
   { unit-name = "woodstock-api", enable = true, start = true },
