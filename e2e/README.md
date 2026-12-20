@@ -32,7 +32,7 @@ cp e2e.conf.example e2e.conf     # adjust ISO paths
 
 Packages to test are read from `artifacts/`: place CI artifact zips there
 (`debian-packages.zip`, `freebsd-packages.zip`,
-`x86_64-pc-windows-msvc.zip`). To download them automatically from a
+`binaries-windows.zip`). To download them automatically from a
 Gitea run:
 
 ```bash

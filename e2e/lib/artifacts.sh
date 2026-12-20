@@ -69,7 +69,7 @@ artifacts_prepare() {
     # artifact envelope, the inner one holds the binaries.
     local outer="${work}/win-outer"
     mkdir -p "${outer}"
-    unzip -qo "$(_artifact_zip x86_64-pc-windows-msvc "${work}")" -d "${outer}"
+    unzip -qo "$(_artifact_zip binaries-windows "${work}")" -d "${outer}"
     local inner
     inner="$(find "${outer}" -name '*.zip' -print -quit)"
     [[ -n "${inner}" ]] || die "no inner zip in the Windows artifact"

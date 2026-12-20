@@ -144,6 +144,7 @@ $configText = @"
 hostname: $hostName
 bind: 0.0.0.0:3657
 password: e2e-shared-secret
+auto_update: false
 "@ -replace "`r`n", "`n"
 [System.IO.File]::WriteAllText((Join-Path $configDir 'config.yaml'), $configText + "`n",
                                (New-Object System.Text.UTF8Encoding $false))
