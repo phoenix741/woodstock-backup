@@ -252,7 +252,7 @@ These behaviors trip up naive scripts; they are documented where they are worked
   `/var/db/woodstock`. What survives — and what truly distinguishes
   `pkg delete` from `apt purge` — are files created after
   installation: `config.yaml` and enrollment certificates.
-- **There is no Windows package**: CI delivers a bare `ws_client_daemon.exe`,
+- **The Windows MSI is not covered yet**: the tests use a bare `ws_client_daemon.exe`,
   and the agent registers itself as a service via its
   `install-service` subcommand. This reads `config.yaml` **before** processing the
   subcommand — so a file must already exist — and writes
@@ -301,9 +301,10 @@ These behaviors trip up naive scripts; they are documented where they are worked
 - **Windows output lines end in CRLF.** `ssh_run` strips carriage returns for the
   windows role, otherwise any exact comparison fails with
   "expected 'Automatic', got 'Automatic'".
-- **`ws_client_daemon.exe` does not start on a bare Windows** system: it imports
-  `VCRUNTIME140.dll`, so the Visual C++ 2015-2022 redistributable is required.
-  Without it, any invocation dies with `0xC0000135` with no message.
+- **A `ws_client_daemon.exe` importing `VCRUNTIME140.dll`** does not start on a
+  bare Windows system: any invocation dies with `0xC0000135` with no message.
+  The C runtime is now linked statically (`.cargo/config.toml`), which `dumpbin`
+  confirms on a local build; it remains to be checked on a bare system.
 
 ## Status
 

@@ -33,7 +33,6 @@ _enroll() {
         scp_to windows "${bundle}" 'C:/agent-bundle.zip'
         ps_script windows <<PS >/dev/null
 Expand-Archive -Path 'C:\agent-bundle.zip' -DestinationPath '${cfg_dir}' -Force
-Add-Content -LiteralPath '${cfg_dir}\config.yaml' -Value 'auto_update: false' -Encoding ascii
 $(client_restart_cmd "${client}")
 PS
     else
@@ -43,7 +42,7 @@ PS
         ssh_script "${client}" <<EOF >/dev/null
 unzip -qo /tmp/agent-bundle.zip -d ${cfg_dir}/
 chmod 600 ${cfg_dir}/*.key ${cfg_dir}/config.yaml
-printf 'xattr: true\n${acl_line}\nauto_update: false\n' >> ${cfg_dir}/config.yaml
+printf 'xattr: true\n${acl_line}\n' >> ${cfg_dir}/config.yaml
 $(client_restart_cmd "${client}")
 EOF
     fi

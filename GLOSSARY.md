@@ -14,6 +14,10 @@ _Avoid_: Device, client, machine
 The Woodstock software running on a Host, which answers the server's requests.
 _Avoid_: Client
 
+**Updater**:
+The program that keeps the Woodstock software of a Windows Host up to date. It is separate from the Agent, which never updates itself.
+_Avoid_: Self-update, auto-updater
+
 **Share**:
 A path on a Host designated to be backed up. Unrelated to a network share.
 _Avoid_: Volume, directory

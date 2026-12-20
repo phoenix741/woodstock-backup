@@ -33,23 +33,36 @@ pub struct ClientDownloadQuery {
     pub client: ClientType,
 }
 
-/// URL mapping for client binaries download (matching TypeScript implementation)
-fn zip_url_mapping(client_type: &ClientType) -> Option<&'static str> {
+/// Generic Windows installer: it imports the configuration placed next to it.
+const WINDOWS_INSTALLER: &str = "woodstock-agent-x86_64-pc-windows-msvc.msi";
+const DAEMON_FILENAME: &str = "ws_client_daemon";
+
+/// Name, in the release, of the file providing the Agent of a given type. Must
+/// match the names published by `.gitea/workflows/on-release.yml`.
+fn release_asset(client_type: &ClientType) -> Option<&'static str> {
     match client_type {
-        ClientType::Windows => Some("binaries-windows-x86_64-pc-windows-msvc.zip"),
-        ClientType::Linux => Some("binaries-linux-x86_64-unknown-linux-gnu.zip"),
-        ClientType::LinuxLite => Some("binaries-linux-lite-x86_64-unknown-linux-gnu.zip"),
+        ClientType::Windows => Some(WINDOWS_INSTALLER),
+        ClientType::Linux => Some("woodstock-portable-x86_64-unknown-linux-gnu.zip"),
+        ClientType::LinuxLite => Some("woodstock-portable-lite-x86_64-unknown-linux-gnu.zip"),
         ClientType::LinuxDeb | ClientType::None => None,
     }
 }
 
-/// Get client daemon filename (matching TypeScript implementation)
-fn client_daemon_filename(windows: bool) -> &'static str {
-    if windows {
-        "ws_client_daemon.exe"
-    } else {
-        "ws_client_daemon"
+/// Turns a release file into the file added to the enrollment bundle, with its
+/// name: the Windows installer as is, or the daemon of a portable archive.
+fn bundle_file(client_type: &ClientType, asset: Vec<u8>) -> Result<(&'static str, Vec<u8>)> {
+    if matches!(client_type, ClientType::Windows) {
+        return Ok((WINDOWS_INSTALLER, asset));
     }
+
+    let mut archive = zip::read::ZipArchive::new(Cursor::new(asset))?;
+    let mut file = archive
+        .by_name(DAEMON_FILENAME)
+        .map_err(|e| eyre::eyre!("File {DAEMON_FILENAME} not found in the ZIP: {e}"))?;
+    let mut buffer = Vec::new();
+    std::io::copy(&mut file, &mut buffer)?;
+
+    Ok((DAEMON_FILENAME, buffer))
 }
 
 /// Find version from package.json (simplified version for Rust)
@@ -90,18 +103,16 @@ fn client_api_url(headers: &HeaderMap) -> String {
     format!("https://{host}:{port}")
 }
 
-/// Download client binary from GitHub releases
-async fn find_client(client_type: &ClientType, version: &str) -> Result<Vec<u8>> {
-    let zip_name = zip_url_mapping(client_type)
+/// Downloads the Agent of a release, as the file to add to the enrollment bundle.
+async fn find_client(client_type: &ClientType, version: &str) -> Result<(&'static str, Vec<u8>)> {
+    let asset_name = release_asset(client_type)
         .ok_or_else(|| eyre::eyre!("Unsupported client type: {:?}", client_type))?;
     let client_url = format!(
-        "https://gogs.shadoware.org/ShadowareOrg/woodstock-backup/releases/download/v{}/{}",
-        version, zip_name
+        "https://gogs.shadoware.org/ShadowareOrg/woodstock-backup/releases/download/v{version}/{asset_name}"
     );
 
     tracing::info!("Downloading client from {}", client_url);
 
-    // Download the ZIP file
     let response = reqwest::get(&client_url).await?;
     if !response.status().is_success() {
         return Err(eyre::eyre!(
@@ -110,25 +121,7 @@ async fn find_client(client_type: &ClientType, version: &str) -> Result<Vec<u8>>
         ));
     }
 
-    let zip_data = response.bytes().await?;
-
-    // Extract the daemon executable from the ZIP
-    let cursor = Cursor::new(zip_data.as_ref());
-    let mut archive = zip::read::ZipArchive::new(cursor)?;
-
-    let daemon_filename = client_daemon_filename(matches!(client_type, ClientType::Windows));
-
-    // Find the daemon file in the ZIP
-    for i in 0..archive.len() {
-        let mut file = archive.by_index(i)?;
-        if file.name()? == daemon_filename {
-            let mut buffer = Vec::new();
-            std::io::copy(&mut file, &mut buffer)?;
-            return Ok(buffer);
-        }
-    }
-
-    Err(eyre::eyre!("File {} not found in the ZIP", daemon_filename))
+    bundle_file(client_type, response.bytes().await?.to_vec())
 }
 
 /// Get all hosts
@@ -330,22 +323,19 @@ server: {server_url}
                 if !matches!(client_type_clone, ClientType::None | ClientType::LinuxDeb) {
                     let version = find_version();
                     match find_client(&client_type_clone, version).await {
-                        Ok(client_binary) => {
-                            let is_windows = matches!(client_type_clone, ClientType::Windows);
-                            let filename = client_daemon_filename(is_windows);
+                        Ok((filename, client_binary)) => {
                             tracing::info!(
                                 "Adding client binary {} to streaming ZIP for host {}",
                                 filename,
                                 name_clone
                             );
-                            // Pour compatibilité max:
-                            // - Windows: attributs DOS (ignore les permissions Unix)
-                            // - Linux: attributs Unix + permissions exécutable
-                            let builder = if is_windows {
-                                // Ne force pas de compatibilité spécifique côté Windows; laisse par défaut
-                                ZipEntryBuilder::new(filename.into(), Compression::Deflate)
+                            let builder =
+                                ZipEntryBuilder::new(filename.into(), Compression::Deflate);
+                            // Unix permissions are meaningless for the Windows installer.
+                            let builder = if matches!(client_type_clone, ClientType::Windows) {
+                                builder
                             } else {
-                                ZipEntryBuilder::new(filename.into(), Compression::Deflate)
+                                builder
                                     .attribute_compatibility(AttributeCompatibility::Unix)
                                     .unix_permissions(0o755)
                             };
@@ -393,4 +383,45 @@ server: {server_url}
         .map_err(|e| ApiError::InternalServerError(e.to_string()))?;
 
     Ok(resp)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn no_published_file_looks_like_what_old_agents_search_for() {
+        for client_type in [
+            ClientType::Windows,
+            ClientType::Linux,
+            ClientType::LinuxLite,
+        ] {
+            let asset = release_asset(&client_type).unwrap();
+            assert!(!asset.contains("binaries"), "{asset}");
+        }
+    }
+
+    #[test]
+    fn a_windows_bundle_holds_the_installer_itself() {
+        let (name, content) = bundle_file(&ClientType::Windows, b"msi".to_vec()).unwrap();
+
+        assert_eq!(name, "woodstock-agent-x86_64-pc-windows-msvc.msi");
+        assert_eq!(content, b"msi");
+    }
+
+    #[test]
+    fn a_linux_bundle_holds_the_daemon_of_the_archive() {
+        let mut archive = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        archive
+            .start_file("ws_client_daemon", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        archive.write_all(b"daemon").unwrap();
+        let asset = archive.finish().unwrap().into_inner();
+
+        let (name, content) = bundle_file(&ClientType::Linux, asset).unwrap();
+
+        assert_eq!(name, "ws_client_daemon");
+        assert_eq!(content, b"daemon");
+    }
 }

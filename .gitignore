@@ -2,3 +2,7 @@ node_modules
 target
 *.cdx.xml
 .env
+# Lock file of the agent activity, written by the e2e tests
+agent.busy
+# WiX extension cache (wix extension add)
+.wix/

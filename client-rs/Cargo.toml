@@ -5,6 +5,8 @@ version = "2.1.0-alpha.20"
 edition = "2021"
 authors = ["Ulrich Vandenhekke <ulrich.vdh@gmail.com>"]
 license = "MIT"
+repository = "https://gogs.shadoware.org/ShadowareOrg/woodstock-backup"
+homepage = "https://woodstock.shadoware.org/"
 build = "build.rs"
 
 [package.metadata.deb]
@@ -50,6 +52,10 @@ path = "src/main.rs"
 name = "ws_client_console"
 path = "src/console.rs"
 
+[[bin]]
+name = "ws_client_updater"
+path = "src/updater_main.rs"
+
 [dependencies]
 async-stream = { workspace = true }
 clap = { workspace = true }
@@ -71,14 +77,7 @@ shlex = { version = "^2.0" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 serde_yaml_ng = { workspace = true }
-self_update = { version = "1.4", default-features = false, features = [
-    "archive-zip",
-    "compression-zip-deflate",
-    "gitea",
-    "progress-bar",
-    "reqwest",
-] }
-semver = "^1.0"
+semver = { version = "^1.0", features = ["serde"] }
 tokio = { workspace = true, features = ["process"] }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }

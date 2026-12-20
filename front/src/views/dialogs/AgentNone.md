@@ -24,8 +24,6 @@ The main configuration is done in the `config.yml` file. Here are all the availa
 - `disable_restauration`: Set to true to disable restore capabilities for security reasons (default: false)
 - `xattr`: Set to true to enable backup of extended attributes on Linux (default: false)
 - `acl`: Set to true to enable backup of ACLs on Linux (default: false)
-- `auto_update`: Enable automatic updates (default: true on Windows, false on other platforms)
-- `update_delay`: Time in seconds between update checks (default: 86400 - 24 hours)
 - `log_directory`: Directory where logs will be stored
 
 You can also start the agent with the `--config-dir` parameter to specify an alternative configuration directory, or set the `CLIENT_PATH` environment variable.

@@ -199,23 +199,29 @@ jobs:
             target: x86_64-unknown-linux-gnu
             features: --features default
             binary_name: binaries-linux
+            asset_name: woodstock-portable-x86_64-unknown-linux-gnu
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
             features: --no-default-features --features "mdns"
             binary_name: binaries-linux-lite
+            asset_name: woodstock-portable-lite-x86_64-unknown-linux-gnu
           - os: freebsd-latest
             target: x86_64-unknown-freebsd
             features: --no-default-features --features "mdns,xattr"
             binary_name: binaries-freebsd
+            asset_name: woodstock-portable-x86_64-unknown-freebsd
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             features: --features default
             binary_name: binaries-windows
+            asset_name: woodstock-portable-x86_64-pc-windows-msvc
         # Disabled musl target for (depending of libm, libc,...)
         # - os: ubuntu-latest
         #   target: x86_64-unknown-linux-musl
         # need dependencies: # musl-dev musl-tools
 
+    # binary_name names the internal artifact (other jobs depend on it),
+    # asset_name the published file (hosts.rs of the server depends on it).
     steps:
       - name: Install dependencies
         if: matrix.os == 'ubuntu-latest'
@@ -248,15 +254,9 @@ jobs:
 
       - name: Build (release)
         env:
-          # Forces the msvc target's crt-static feature, guaranteeing it wins
-          # over any ambient RUSTFLAGS on the runner. In practice this does
-          # NOT fully eliminate the dynamic CRT dependency (see the check
-          # below): ws_client_daemon.exe still pulls in VCRUNTIME140.dll and
-          # several api-ms-win-crt-* apisets, most likely via VSSAPI.LIB from
-          # the Windows SDK, which cannot be recompiled statically. Left in
-          # place as a correct, harmless forcing of the flag; the Visual C++
-          # Redistributable is documented as a real prerequisite instead
-          # (docs/website/doc/agent.md).
+          # Links the C runtime into the exe, as .cargo/config.toml does: the
+          # variable wins over any ambient RUSTFLAGS of the runner. The check
+          # below warns if a runtime DLL is needed anyway.
           CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static
         run: cargo build --verbose --release --target ${{ matrix.target }} ${{
           matrix.features }}
@@ -308,20 +308,71 @@ jobs:
         run: |
           cd zipfile
           find . -type f \( -name "*.d" -o -name "*.pdb" \) -delete
-          zip -r "${{ matrix.binary_name }}-${{ matrix.target }}.zip" *
+          zip -r "${{ matrix.asset_name }}.zip" *
 
       - name: Archive binary (Windows)
         if: matrix.os == 'windows-latest'
         run: |
           cd zipfile
-          powershell -Command "Get-ChildItem -Path * -Exclude *.d,*.pdb | Compress-Archive -DestinationPath ${{ matrix.binary_name }}-${{ matrix.target }}.zip"
+          powershell -Command "Get-ChildItem -Path * -Exclude *.d,*.pdb | Compress-Archive -DestinationPath ${{ matrix.asset_name }}.zip"
+
+      # MSI of the Windows Agent and its updater (see docs/adr/0001).
+      # WiX is a .NET tool, pinned in .config/dotnet-tools.json. Its binaries are
+      # covered by the OSMF EULA, accepted here by `-acceptEula` (see
+      # docs/adr/0002).
+      - name: Setup .NET (WiX)
+        if: matrix.os == 'windows-latest' && github.event_name == 'push'
+        uses: actions/setup-dotnet@v4
+        env:
+          # The default folder, under Program Files, needs elevation.
+          DOTNET_INSTALL_DIR: ${{ runner.temp }}\dotnet
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Install WiX Toolset
+        if: matrix.os == 'windows-latest' && github.event_name == 'push'
+        run: |
+          dotnet tool restore
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # The extensions must have the version of the tool.
+          $wix = (Get-Content ../.config/dotnet-tools.json -Raw | ConvertFrom-Json).tools.wix.version
+          dotnet wix extension add -acceptEula wix7 "WixToolset.Util.wixext/$wix" "WixToolset.Firewall.wixext/$wix" "WixToolset.UI.wixext/$wix"
+          exit $LASTEXITCODE
+        working-directory: client-rs
+        shell: pwsh
+
+      - name: Build MSI
+        if: matrix.os == 'windows-latest' && github.event_name == 'push' &&
+          needs.prerelease.outputs.next_version != ''
+        run: |
+          # Windows Installer compares three numbers only: the updater encodes
+          # the version, and fails beyond what the encoding can hold.
+          $release = "../target/${{ matrix.target }}/release"
+          $msiVersion = & "$release/ws_client_updater.exe" msi-version ${{ needs.prerelease.outputs.next_version }}
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $msi = "../target/wix/woodstock-agent-${{ matrix.target }}.msi"
+          dotnet wix build -acceptEula wix7 wix/main.wxs -arch x64 -d "Version=$msiVersion" -d "CargoTargetBinDir=$release" -ext WixToolset.Util.wixext -ext WixToolset.Firewall.wixext -ext WixToolset.UI.wixext -pdbtype none -o $msi
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # Windows Installer consistency checks (ICE).
+          dotnet wix msi validate -acceptEula wix7 $msi
+          exit $LASTEXITCODE
+        working-directory: client-rs
+        shell: pwsh
+
+      - name: Upload MSI artifact
+        if: matrix.os == 'windows-latest' && github.event_name == 'push' &&
+          needs.prerelease.outputs.next_version != ''
+        uses: christopherhx/gitea-upload-artifact@v7
+        with:
+          name: msi-windows
+          path: target/wix/*.msi
 
       - name: Upload artifacts
         uses: christopherhx/gitea-upload-artifact@v7
         with:
           name: ${{ matrix.binary_name }}
           path: |
-            zipfile/${{ matrix.binary_name }}-${{ matrix.target }}.zip
+            zipfile/${{ matrix.asset_name }}.zip
 
   upload:
     env:
