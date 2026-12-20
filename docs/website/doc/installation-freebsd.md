@@ -50,7 +50,7 @@ This installs:
 
 ## 3. Install Valkey
 
-Woodstock server requires **Valkey** (Redis-compatible) for job queue and distributed locks:
+Woodstock server requires **Valkey 9.0 or later** (Redis-compatible) for job queue and distributed locks. The `databases/valkey` port provides it; `databases/valkey8` is too old:
 
 ```bash
 pkg install databases/valkey

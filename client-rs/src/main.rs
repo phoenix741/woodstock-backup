@@ -136,7 +136,7 @@ async fn start_client(
     info!("All certificates loaded successfully");
 
     let addr = config.bind.parse()?;
-    let woodstock_client = WoodstockClient::new(std::path::Path::new(&config_path), &config);
+    let woodstock_client = WoodstockClient::new(std::path::Path::new(&config_path), &config)?;
     let fs_accessor_shutdown = woodstock_client.fs_accessor();
 
     let identity = Identity::from_pem(public_key, private_key);
@@ -245,6 +245,8 @@ use updater::{schedule_weekly_updates, update};
 async fn main() -> Result<()> {
     // Install the global crypto provider for rustls 0.23+
     // We ignore the error if it is already installed.
+    // rustls deprecates `ring` to push aws-lc-rs; switching provider is out of scope.
+    #[allow(deprecated)]
     let _ = ring::default_provider().install_default();
 
     color_eyre::install()?;

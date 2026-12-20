@@ -97,7 +97,7 @@ import { useDevices } from '@/utils/devices';
 import { useEvents } from '@/utils/events';
 import { addMonths } from 'date-fns';
 import { computed, ref, watch } from 'vue';
-import { VDateInput } from 'vuetify/labs/VDateInput';
+import { VDateInput } from 'vuetify/components/VDateInput';
 
 const startDate = ref(addMonths(new Date(), -1));
 const endDate = ref(new Date());

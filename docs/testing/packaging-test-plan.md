@@ -54,7 +54,8 @@ Versions to note before starting:
 ### 1.1 Debian (`apt install ./woodstock-*.deb` or Gitea repository)
 
 - [ ] `apt install` resolves dependencies (`ca-certificates`, and for server
-      `valkey | redis-server`) without manual intervention
+      `valkey-server (>= 9.0) | redis-server (>= 5:7.4)`) without manual intervention:
+      Debian 13 installs `redis-server`, Debian 14+ installs `valkey-server`
 - [ ] No dpkg errors/warnings during `postinst`
 - [ ] `dpkg -s woodstock-client` / `dpkg -s woodstock-server` : `Maintainer:`
       field properly formatted as `Ulrich Vandenhekke <ulrich.vdh@gmail.com>`

@@ -1,26 +1,49 @@
 //! Job Worker Binary: lance les 4 workers (backup, interactive, maintenance, archive)
 
-use apalis::{
-    layers::{retry::RetryPolicy, tracing::TraceLayer},
-    prelude::*,
-};
+use apalis::{layers::tracing::TraceLayer, prelude::*};
 use color_eyre::eyre::Result;
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 use tracing::{error, info};
 use woodstock::config::Configuration;
 use woodstock_server_rs::{
     jobs::{
-        config::JobWorkerConfig, layers::job_log::JobLogLayer, state::ApiWorkerState, types::*,
-        workers::*,
+        config::JobWorkerConfig, layers::job_log::JobLogLayer, state::ApiWorkerState,
+        storage::worker_builder, types::*, workers::*,
     },
     logger::init_job_worker_logging,
 };
+
+/// Pause before restarting a failed worker, so an unreachable Redis does not
+/// turn into a busy loop.
+const WORKER_RESTART_DELAY: Duration = Duration::from_secs(5);
+
+/// Runs the worker of one queue until it stops, starting it again after a
+/// failure: a Redis error is enough to stop an Apalis worker. Each queue has its
+/// own monitor, so the pause before a restart does not hold up the other workers.
+async fn keep_running(register: impl Fn(Monitor) -> Monitor) {
+    loop {
+        let monitor = register(Monitor::new()).on_event(|worker, event| match event {
+            Event::Error(err) => {
+                error!(worker = %worker.name(), error = %err, "Apalis worker event")
+            }
+            Event::HeartBeat => {}
+            _ => info!(worker = %worker.name(), "Event: {event}"),
+        });
+        match monitor.run().await {
+            Ok(()) => return,
+            Err(err) => error!(error = %err, "Apalis worker failed, restarting"),
+        }
+        tokio::time::sleep(WORKER_RESTART_DELAY).await;
+    }
+}
 
 #[tokio::main]
 async fn main() -> Result<()> {
     color_eyre::install()?;
 
     // Initialize crypto provider for rustls before any TLS operations
+    // rustls deprecates `ring` to push aws-lc-rs; switching provider is out of scope.
+    #[allow(deprecated)]
     rustls::crypto::ring::default_provider()
         .install_default()
         .map_err(|_| eyre::eyre!("Failed to install crypto provider"))?;
@@ -53,65 +76,63 @@ async fn main() -> Result<()> {
 
     let executors = JobExecutors::new().with_progress(state.progress_publisher.clone());
 
-    // Lancer les 3 workers
-    let mut monitor = Monitor::new();
+    // One factory per queue: `keep_running` builds its worker again after a failure.
     // backup
-    monitor = monitor.register({
+    let backup = {
         let storage = state.apalis_redis_storage.backup_storage.clone();
         let execs = executors.clone();
-        WorkerBuilder::new("backup-worker")
-            .data(state.clone())
-            .retry(RetryPolicy::retries(3))
-            .catch_panic()
-            .concurrency(backup_concurrency)
-            .layer(
-                woodstock_server_rs::jobs::layers::progress::ProgressLayer::new(
-                    state.progress_publisher.clone(),
-                ),
-            )
-            .layer(TraceLayer::new())
-            .backend(storage)
-            .build_fn(
-                move |job: BackupQueueJob,
-                      task_id: TaskId,
-                      state: Data<Arc<ApiWorkerState>>,
-                      attempt: Attempt| {
-                    let e = execs.clone();
-                    async move {
-                        let res = match job {
-                            BackupQueueJob::Save(data) => {
-                                e.handle_backup(task_id, state, data, attempt).await
-                            }
-                            BackupQueueJob::Remove(data) => {
-                                e.handle_remove(task_id, state, data, attempt).await
-                            }
-                        };
-                        res.map_err(|err| {
-                            apalis::prelude::Error::from(
-                                Box::<dyn std::error::Error + Send + Sync>::from(err),
-                            )
-                        })
-                    }
-                },
-            )
-    });
+        let state = state.clone();
+        move |_restarts| {
+            let execs = execs.clone();
+            worker_builder("backup-worker", storage.clone(), backup_concurrency)
+                .data(state.clone())
+                .layer(
+                    woodstock_server_rs::jobs::layers::progress::ProgressLayer::new(
+                        state.progress_publisher.clone(),
+                    ),
+                )
+                .layer(TraceLayer::new())
+                .build(
+                    move |job: BackupQueueJob,
+                          task_id: TaskId,
+                          state: Data<Arc<ApiWorkerState>>,
+                          attempt: Attempt| {
+                        let e = execs.clone();
+                        async move {
+                            let res = match job {
+                                BackupQueueJob::Save(data) => {
+                                    e.handle_backup(task_id, state, data, attempt).await
+                                }
+                                BackupQueueJob::Remove(data) => {
+                                    e.handle_remove(task_id, state, data, attempt).await
+                                }
+                            };
+                            res.map_err(BoxDynError::from)
+                        }
+                    },
+                )
+        }
+    };
     // interactive (restore)
-    monitor = monitor.register({
+    let interactive = {
         let storage = state.apalis_redis_storage.interactive_storage.clone();
         let execs = executors.clone();
-        WorkerBuilder::new("interactive-worker")
+        let state = state.clone();
+        move |_restarts| {
+            let execs = execs.clone();
+            worker_builder(
+                "interactive-worker",
+                storage.clone(),
+                worker_cfg.restore_concurrency,
+            )
             .data(state.clone())
-            .retry(RetryPolicy::retries(3))
-            .catch_panic()
-            .concurrency(worker_cfg.restore_concurrency)
             .layer(
                 woodstock_server_rs::jobs::layers::progress::ProgressLayer::new(
                     state.progress_publisher.clone(),
                 ),
             )
             .layer(TraceLayer::new())
-            .backend(storage)
-            .build_fn(
+            .build(
                 move |job: RestoreJobData,
                       task_id: TaskId,
                       state: Data<Arc<ApiWorkerState>>,
@@ -120,34 +141,32 @@ async fn main() -> Result<()> {
                     async move {
                         e.handle_restore(task_id, state, job, attempt)
                             .await
-                            .map_err(|err| {
-                                apalis::prelude::Error::from(Box::<
-                                    dyn std::error::Error + Send + Sync,
-                                >::from(
-                                    err
-                                ))
-                            })
+                            .map_err(BoxDynError::from)
                     }
                 },
             )
-    });
+        }
+    };
     // maintenance
-    monitor = monitor.register({
+    let maintenance = {
         let storage = state.apalis_redis_storage.maintenance_storage.clone();
         let execs = executors.clone();
-        WorkerBuilder::new("maintenance-worker")
+        let state = state.clone();
+        move |_restarts| {
+            let execs = execs.clone();
+            worker_builder(
+                "maintenance-worker",
+                storage.clone(),
+                worker_cfg.maintenance_concurrency,
+            )
             .data(state.clone())
-            .retry(RetryPolicy::retries(3))
-            .catch_panic()
-            .concurrency(worker_cfg.maintenance_concurrency)
             .layer(
                 woodstock_server_rs::jobs::layers::progress::ProgressLayer::new(
                     state.progress_publisher.clone(),
                 ),
             )
             .layer(TraceLayer::new())
-            .backend(storage)
-            .build_fn(
+            .build(
                 move |job: MaintenanceJobData,
                       task_id: TaskId,
                       state: Data<Arc<ApiWorkerState>>,
@@ -163,33 +182,33 @@ async fn main() -> Result<()> {
                             }
                             MaintenanceJobData::Stats(_) => e.handle_stats(state, attempt).await,
                         };
-                        res.map_err(|err| {
-                            apalis::prelude::Error::from(
-                                Box::<dyn std::error::Error + Send + Sync>::from(err),
-                            )
-                        })
+                        res.map_err(BoxDynError::from)
                     }
                 },
             )
-    });
+        }
+    };
 
     // archive
-    monitor = monitor.register({
+    let archive = {
         let storage = state.apalis_redis_storage.archive_storage.clone();
         let execs = executors.clone();
-        WorkerBuilder::new("archive-worker")
+        let state = state.clone();
+        move |_restarts| {
+            let execs = execs.clone();
+            worker_builder(
+                "archive-worker",
+                storage.clone(),
+                worker_cfg.archive_concurrency,
+            )
             .data(state.clone())
-            .retry(RetryPolicy::retries(3))
-            .catch_panic()
-            .concurrency(worker_cfg.archive_concurrency)
             .layer(
                 woodstock_server_rs::jobs::layers::progress::ProgressLayer::new(
                     state.progress_publisher.clone(),
                 ),
             )
             .layer(TraceLayer::new())
-            .backend(storage)
-            .build_fn(
+            .build(
                 move |job: ArchiveJobData,
                       task_id: TaskId,
                       state: Data<Arc<ApiWorkerState>>,
@@ -201,32 +220,19 @@ async fn main() -> Result<()> {
                                 e.handle_archive_run(task_id, state, data, attempt).await
                             }
                         };
-                        res.map_err(|err| {
-                            apalis::prelude::Error::from(
-                                Box::<dyn std::error::Error + Send + Sync>::from(err),
-                            )
-                        })
+                        res.map_err(BoxDynError::from)
                     }
                 },
             )
-    });
+        }
+    };
 
-    monitor
-        // .shutdown_timeout(Duration::from_secs(5))
-        .on_event(|e| match e.inner() {
-            apalis::prelude::Event::Error(err) => {
-                error!(worker = %e.id().name(), error = %err, "Apalis worker event")
-            }
-            _ => info!("Event: {e}"),
-        })
-        .run()
-        // .run_with_signal(async {
-        //     info!("Monitor started");
-        //     tokio::signal::ctrl_c().await?;
-        //     info!("Monitor starting shutdown");
-        //     Ok(())
-        // })
-        .await?;
+    tokio::join!(
+        keep_running(|monitor| monitor.register(backup.clone())),
+        keep_running(|monitor| monitor.register(interactive.clone())),
+        keep_running(|monitor| monitor.register(maintenance.clone())),
+        keep_running(|monitor| monitor.register(archive.clone())),
+    );
 
     info!("Job worker shutting down");
     Ok(())

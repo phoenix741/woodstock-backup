@@ -68,7 +68,7 @@ pub fn register_service(redis_url: String, service_type: &'static str, version: 
             interval.tick().await;
 
             let write = async {
-                let mut conn = client.get_multiplexed_async_connection().await?;
+                let mut conn = crate::utils::redis_connection::multiplexed(&client).await?;
                 redis::pipe()
                     .atomic()
                     .hset(&key, "service_type", service_type)
@@ -106,8 +106,7 @@ pub fn register_service(redis_url: String, service_type: &'static str, version: 
 /// other registry/cache scan in this codebase (see `ProgressReader::list` in server-rs).
 pub async fn list_services(redis_url: &str) -> Result<Vec<ServiceInfo>> {
     let client = Client::open(redis_url).wrap_err("Failed to open Redis connection")?;
-    let mut conn = client
-        .get_multiplexed_async_connection()
+    let mut conn = crate::utils::redis_connection::multiplexed(&client)
         .await
         .wrap_err("Failed to connect to Redis")?;
 

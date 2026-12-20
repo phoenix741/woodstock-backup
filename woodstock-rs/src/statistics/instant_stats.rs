@@ -25,7 +25,7 @@ pub fn to_host_usage(stats: &PoolStatistics) -> HostStatsUsage {
 }
 
 pub fn get_space<P: AsRef<Path>>(pool_path: P) -> Result<StatsDiskUsage> {
-    let mut disks = Disks::new_with_refreshed_list();
+    let mut disks = Disks::new_with_refreshed_list()?;
     disks.sort_by(|a, b| {
         a.mount_point()
             .components()

@@ -11,7 +11,7 @@ resolver = "2"
 
 [workspace.dependencies]
 # Common async runtime and utilities
-tokio = { version = "^1.50", features = [
+tokio = { version = "^1.54", features = [
   "fs",
   "macros",
   "rt-multi-thread",
@@ -52,7 +52,7 @@ reqwest = { version = "^0.13", default-features = false, features = [
 ] }
 
 # Utilities
-uuid = { version = "^1.22", features = [
+uuid = { version = "^1.29", features = [
   "v4",
   "v7",
   "fast-rng",
@@ -63,21 +63,20 @@ hex = { version = "^0.4", features = ["serde"] }
 hostname = "^0.4"
 chrono = { version = "^0.4", features = ["serde"] }
 rand = "^0.10"
-lru = "^0.18"
+lru = "^0.19"
 hyper-util = "^0.1"
-jsonwebtoken = { version = "^11.0", features = ["rust_crypto"] }
-mdns-sd = "^0.20"
-redis = { version = "0.32.5", features = [
+jsonwebtoken = { version = "^12.0", features = ["rust_crypto"] }
+mdns-sd = "^0.23"
+redis = { version = "1.8", features = [
   "aio",
   "tokio-comp",
   "connection-manager",
 ] }
-sysinfo = { version = "^0.39", default-features = true }
+sysinfo = { version = "^0.40", default-features = true }
 tower = "^0.5"
-libc = "^0.2"
 
 # CLI and console
-clap = { version = "^4.5", features = ["derive"] }
+clap = { version = "^4.6", features = ["derive"] }
 console = "^0.16"
 indicatif = "^0.18"
 
@@ -89,8 +88,8 @@ rustls = { version = "0.23", features = [
   "tls12",
 ], default-features = false }
 sha2 = "^0.11"
-sha3 = "^0.10"
-blake3 = "1.8.3"
+sha3 = "^0.12"
+blake3 = "1.8.9"
 
 # Compression
 async-compression = { version = "^0.4", features = [

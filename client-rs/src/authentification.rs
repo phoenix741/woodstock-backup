@@ -72,19 +72,25 @@ impl Service {
     /// # Returns
     ///
     /// A new instance of the `Service` struct.
-    #[must_use]
-    pub fn new(certificate_path: &Path, config: &ClientConfig) -> Self {
-        Self {
+    ///
+    /// # Errors
+    ///
+    /// Fails if the configured `secret` is empty.
+    pub fn new(certificate_path: &Path, config: &ClientConfig) -> Result<Self> {
+        let secret = config.secret.as_bytes();
+        let unusable = |e| eyre!("Invalid `secret` in the client configuration: {e}");
+
+        Ok(Self {
             context: HashMap::new(),
             certificate_path: certificate_path.to_path_buf(),
             hostname: config.hostname.to_string(),
             password: config.password.to_string(),
-            encoding_secret: EncodingKey::from_secret(config.secret.as_bytes()),
-            decoding_secret: DecodingKey::from_secret(config.secret.as_bytes()),
+            encoding_secret: EncodingKey::from_secret(secret).map_err(unusable)?,
+            decoding_secret: DecodingKey::from_secret(secret).map_err(unusable)?,
             backup_timeout: config.backup_timeout,
             max_backup_seconds: config.max_backup_seconds,
             disable_restauration: config.disable_restauration,
-        }
+        })
     }
 
     /// Authenticates the server using the provided token.
@@ -246,5 +252,22 @@ impl Service {
 
         info!("Session {} logged out", session_id);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_empty_secret_is_reported_as_a_configuration_error() {
+        let config = ClientConfig {
+            secret: String::new(),
+            ..ClientConfig::default()
+        };
+
+        let error = Service::new(Path::new("."), &config).err().unwrap();
+
+        assert!(error.to_string().contains("secret"), "{error}");
     }
 }

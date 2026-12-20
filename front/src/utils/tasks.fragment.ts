@@ -240,6 +240,7 @@ export const JobFragmentDoc = graphql(/* GraphQL */ `
     host
     failedReason
     data {
+      __typename
       ...JobBackupData
       ...JobRestoreData
       ...JobRemoveData
@@ -248,6 +249,7 @@ export const JobFragmentDoc = graphql(/* GraphQL */ `
       ...JobArchiveData
     }
     progress {
+      __typename
       ...BackupTaskState
       ...RestoreTaskState
       ...RemoveTaskState

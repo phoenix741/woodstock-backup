@@ -66,6 +66,8 @@ async fn main() -> Result<()> {
     color_eyre::install()?;
 
     // Initialize crypto provider for rustls before any TLS operations
+    // rustls deprecates `ring` to push aws-lc-rs; switching provider is out of scope.
+    #[allow(deprecated)]
     rustls::crypto::ring::default_provider()
         .install_default()
         .map_err(|_| eyre!("Failed to install crypto provider"))?;
@@ -169,7 +171,7 @@ async fn run_host_online_subscriber(
     scheduling_config: SchedulingConfig,
 ) {
     loop {
-        let mut con = match redis_client.get_multiplexed_async_connection().await {
+        let mut con = match woodstock::utils::redis_connection::multiplexed(&redis_client).await {
             Ok(con) => con,
             Err(e) => {
                 warn!("Failed to get Redis connection for {HOST_ONLINE_CHANNEL}: {e}");
@@ -409,7 +411,7 @@ fn archive_profile_attempt_key(profile_name: &str) -> String {
 }
 
 async fn get_nightly_last_run(redis_client: &redis::Client) -> Option<DateTime<Local>> {
-    let mut con = match redis_client.get_multiplexed_async_connection().await {
+    let mut con = match woodstock::utils::redis_connection::multiplexed(&redis_client).await {
         Ok(con) => con,
         Err(e) => {
             warn!("Failed to get Redis connection to read nightly last-run: {e}");
@@ -427,7 +429,7 @@ async fn get_nightly_last_run(redis_client: &redis::Client) -> Option<DateTime<L
 }
 
 async fn set_nightly_last_run(redis_client: &redis::Client, at: DateTime<Local>) {
-    let Ok(mut con) = redis_client.get_multiplexed_async_connection().await else {
+    let Ok(mut con) = woodstock::utils::redis_connection::multiplexed(&redis_client).await else {
         warn!("Failed to get Redis connection to persist nightly last-run");
         return;
     };

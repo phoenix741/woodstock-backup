@@ -233,7 +233,7 @@ pub async fn set_next_attempt(
     at: DateTime<Local>,
     config: &SchedulingConfig,
 ) {
-    let Ok(mut con) = redis_client.get_multiplexed_async_connection().await else {
+    let Ok(mut con) = woodstock::utils::redis_connection::multiplexed(&redis_client).await else {
         warn!("Failed to get Redis connection to persist next-attempt for host {host}");
         return;
     };
@@ -253,7 +253,7 @@ pub async fn set_next_attempt(
 /// it, which is the safer failure mode. Redis errors are logged so a systemic outage (which
 /// would otherwise look like every host's cooldown mysteriously disappearing) is visible.
 pub async fn get_next_attempt(redis_client: &redis::Client, host: &str) -> Option<DateTime<Local>> {
-    let mut con = match redis_client.get_multiplexed_async_connection().await {
+    let mut con = match woodstock::utils::redis_connection::multiplexed(&redis_client).await {
         Ok(con) => con,
         Err(e) => {
             warn!("Failed to get Redis connection to read next-attempt for host {host}: {e}");

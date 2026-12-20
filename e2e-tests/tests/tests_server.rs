@@ -77,7 +77,7 @@ async fn server_and_client_stub(
         snapshot: false,
     };
 
-    let woodstock_client = WoodstockClient::new(config_path, &config);
+    let woodstock_client = WoodstockClient::new(config_path, &config).unwrap();
 
     let (client, server) = tokio::io::duplex(1024);
 

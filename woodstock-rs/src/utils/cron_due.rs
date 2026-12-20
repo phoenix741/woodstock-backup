@@ -86,4 +86,27 @@ mod tests {
     fn invalid_cron_expression_errors() {
         assert!(next_due_at("not a cron", None, Local::now()).is_err());
     }
+
+    /// Users write these expressions in their configuration: the `cron` crate
+    /// must keep reading them the same way. Sunday is day 1.
+    #[test]
+    fn expressions_keep_their_meaning() {
+        // Friday 2026-03-06, noon.
+        let last_run = at(2026, 3, 6, 12, 0, 0);
+        for (cron, expected) in [
+            ("0 0 3 * * SAT *", at(2026, 3, 7, 3, 0, 0)),
+            ("0 0 3 * * 1 *", at(2026, 3, 8, 3, 0, 0)),
+            ("0 0 3 * * 7 *", at(2026, 3, 7, 3, 0, 0)),
+            ("0 0 3 * * MON-FRI *", at(2026, 3, 9, 3, 0, 0)),
+            ("0 0 4 1 * * *", at(2026, 4, 1, 4, 0, 0)),
+            ("0 */15 * * * * *", at(2026, 3, 6, 12, 15, 0)),
+            ("0 0 3 13 * FRI *", at(2026, 3, 13, 3, 0, 0)),
+            ("0 0 3 * * *", at(2026, 3, 7, 3, 0, 0)),
+            ("@weekly", at(2026, 3, 8, 0, 0, 0)),
+        ] {
+            let due = next_due_at(cron, Some(last_run), last_run).unwrap();
+            assert_eq!(due, Some(expected), "{cron}");
+        }
+        assert!(next_due_at("0 3 * * *", None, last_run).is_err());
+    }
 }

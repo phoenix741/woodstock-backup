@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use apalis::prelude::{Attempt, Data, Storage, TaskId};
+use apalis::prelude::{Attempt, Data, TaskId};
 // plus d'import apalis Error ici, uniquement eyre::Result dans les handlers
 use eyre::{eyre, Result, WrapErr};
 use tracing::instrument;
@@ -12,6 +12,7 @@ use super::progress::{
     ProgressUpdate,
 };
 use crate::jobs::state::ApiWorkerState;
+use crate::jobs::storage::enqueue;
 use crate::jobs::types::*;
 use chrono::Local;
 use tokio::sync::mpsc;
@@ -198,23 +199,16 @@ impl JobExecutors {
                     };
                     let mut storage = state.apalis_redis_storage.backup_storage.clone();
                     let rescue_number = rescue_data.number;
-                    match storage
-                        .push(BackupQueueJob::Save(rescue_data.clone()))
-                        .await
-                    {
-                        Ok(parts) => {
+                    match enqueue(&mut storage, BackupQueueJob::Save(rescue_data.clone())).await {
+                        Ok(id) => {
                             if let Some(publi) = &self.progress {
                                 let _ = publi
-                                    .create_job(
-                                        &parts.task_id.to_string(),
-                                        JobKind::with_backup(rescue_data),
-                                        Some(&host),
-                                    )
+                                    .create_job(&id, JobKind::with_backup(rescue_data), Some(&host))
                                     .await;
                             }
                             info!(
                                 "[{}] Rescue job {} queued for backup #{} of {}",
-                                task_id, parts.task_id, rescue_number, host
+                                task_id, id, rescue_number, host
                             );
                         }
                         Err(e) => {

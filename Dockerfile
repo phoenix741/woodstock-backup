@@ -1,7 +1,7 @@
 #
 # -------- Base Rust -----------
 ARG RUST_VERSION=1
-ARG NODE_VERSION=24-slim
+ARG NODE_VERSION=26-slim
 ARG DEBIAN_VERSION=trixie
 ARG CARGO_ARGS="--workspace --bins"
 

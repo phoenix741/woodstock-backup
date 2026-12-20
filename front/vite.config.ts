@@ -1,7 +1,7 @@
 import { fileURLToPath, URL } from 'node:url';
 
 import { defineConfig } from 'vite';
-import { version as appVersion } from './package.json';
+import packageJson from './package.json' with { type: 'json' };
 import vue from '@vitejs/plugin-vue';
 import vueDevTools from 'vite-plugin-vue-devtools';
 import vuetify, { transformAssetUrls } from 'vite-plugin-vuetify';
@@ -32,7 +32,7 @@ export default defineConfig({
     // dry-run in the `prerelease` job) and passes it here — the front build otherwise runs before
     // `package.json` is bumped by the actual `semantic-release` run, so `appVersion` would always
     // lag one release behind.
-    __APP_VERSION__: JSON.stringify(process.env.VITE_APP_VERSION || appVersion),
+    __APP_VERSION__: JSON.stringify(process.env.VITE_APP_VERSION || packageJson.version),
   },
   resolve: {
     alias: {

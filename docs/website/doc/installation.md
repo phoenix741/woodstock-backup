@@ -11,7 +11,7 @@ Woodstock Backup consists of two main components:
   - `job_worker` — Asynchronous backup/restore/maintenance worker
   - `scheduler` — Cron-based scheduler that queues jobs
 
-All server services share the same Docker image and communicate through **Valkey** (a Redis-compatible store).
+All server services share the same Docker image and communicate through **Valkey 9.0 or later** (a Redis-compatible store; Valkey 8 and older are not supported).
 
 ## Installation Methods
 

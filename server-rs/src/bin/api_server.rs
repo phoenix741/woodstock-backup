@@ -16,6 +16,8 @@ use woodstock_server_rs::logger::init_logging;
 #[tokio::main]
 async fn main() -> Result<()> {
     // Initialize crypto provider for rustls before any TLS operations
+    // rustls deprecates `ring` to push aws-lc-rs; switching provider is out of scope.
+    #[allow(deprecated)]
     rustls::crypto::ring::default_provider()
         .install_default()
         .map_err(|_| eyre::eyre!("Failed to install crypto provider"))?;

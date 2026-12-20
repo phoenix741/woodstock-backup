@@ -8,8 +8,7 @@ The `server-rs` crate implements the application logic of the Woodstock server. 
 * **async-graphql**: GraphQL layer (Queries, Mutations, WebSocket Subscriptions).
 * **Tonic**: gRPC framework for communication with client agents.
 * **Tower**: Middleware for the HTTP service (timeout, tracing, compression).
-* **Apalis + apalis-redis**: Asynchronous job queue management (replaces a manual BLPOP).
-* **apalis-cron**: CRON scheduling for the scheduler.
+* **Apalis 1.x + apalis-redis**: Asynchronous job queues (replaces a manual BLPOP). A failing job runs 4 times before being moved to the dead set.
 * **Redis-rs**: Redis client for distributed locks and progress Pub/Sub.
 * **rcgen / rustls**: mTLS certificate generation and validation.
 * **utoipa / Swagger UI**: Automatically generated OpenAPI documentation.

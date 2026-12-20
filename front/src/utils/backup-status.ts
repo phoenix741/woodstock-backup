@@ -2,10 +2,10 @@
  * Backup Status Utilities
  *
  * This module provides utilities for handling backup status types, colors, labels and icons.
- * It supports both regular BackupStatusDto and GraphQL fragments.
+ * It supports any selection of a backup status.
  */
 
-import type { BackupStatusDto, BackupStatusFieldsFragment } from '@/generated/graphql';
+import type { BackupStatusFieldsFragment } from '@/generated/graphql';
 import {
   BackupStatusTypeDto,
   FinishingStageDto,
@@ -17,10 +17,9 @@ import { computed } from 'vue';
 import vuetify from '../plugins/vuetify';
 
 /**
- * Union type that accepts both full BackupStatusDto and GraphQL fragments
+ * Status of a backup, as any query selects it
  */
 export type BackupStatusLike =
-  | BackupStatusDto
   | BackupStatusFieldsFragment
   | {
       __typename?: 'BackupStatusDto';

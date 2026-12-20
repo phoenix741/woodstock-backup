@@ -286,7 +286,7 @@ impl PoolLockRedis {
         operation_name: impl Into<LockOperation>,
     ) -> Result<Self> {
         let client = Client::open(redis_url)?;
-        let mut conn = client.get_multiplexed_async_connection().await?;
+        let mut conn = crate::utils::redis_connection::multiplexed(&client).await?;
         let operation_name = operation_name.into();
 
         if tracing::enabled!(tracing::Level::DEBUG) {
@@ -921,7 +921,7 @@ impl PoolLockRedis {
         let cancel_token = self.cancellation_token.clone();
 
         let handle = tokio::spawn(async move {
-            let mut conn = match client.get_multiplexed_async_connection().await {
+            let mut conn = match crate::utils::redis_connection::multiplexed(&client).await {
                 Ok(c) => c,
                 Err(e) => {
                     error!("Failed to get Redis connection for heartbeat: {}", e);
@@ -1716,7 +1716,9 @@ mod tests {
             .unwrap());
 
         let client = Client::open(redis_url()).unwrap();
-        let mut conn = client.get_multiplexed_async_connection().await.unwrap();
+        let mut conn = crate::utils::redis_connection::multiplexed(&client)
+            .await
+            .unwrap();
         let owner: Option<String> = conn
             .get(format!("lock:{}:exclusive", resource))
             .await

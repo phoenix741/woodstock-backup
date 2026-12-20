@@ -121,7 +121,7 @@ async fn find_client(client_type: &ClientType, version: &str) -> Result<Vec<u8>>
     // Find the daemon file in the ZIP
     for i in 0..archive.len() {
         let mut file = archive.by_index(i)?;
-        if file.name() == daemon_filename {
+        if file.name()? == daemon_filename {
             let mut buffer = Vec::new();
             std::io::copy(&mut file, &mut buffer)?;
             return Ok(buffer);

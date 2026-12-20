@@ -32,11 +32,11 @@ harness = false
 [dependencies]
 async-compression = { workspace = true }
 async-stream = { workspace = true }
-async-walkdir = "^2.1"
+async-walkdir = "^2.2"
 base64 = { workspace = true }
-bytes = "^1.11"
+bytes = "^1.12"
 chrono = { workspace = true }
-dns-lookup = "^3.0"
+dns-lookup = "^4.0"
 eyre = { workspace = true }
 futures = { workspace = true }
 globset = { workspace = true }
@@ -53,16 +53,15 @@ redis = { workspace = true, features = [
   "aio",
   "tokio-comp",
   "streams",
-  "safe_iterators",
 ] }
-rsa = "^0.9"
+rsa = "^0.10"
 serde = { workspace = true }
 serde_json = { workspace = true }
 serde_path_serializer = "^1.0"
-serde_with = { version = "^3.17", features = ["hex", "base64"] }
+serde_with = { version = "^3.25", features = ["hex", "base64"] }
 serde_yaml_ng = { workspace = true }
 sha2 = { workspace = true }
-sha3 = { workspace = true, features = ["asm"] }
+sha3 = { workspace = true }
 blake3 = { workspace = true, features = ["rayon", "mmap"] }
 tempfile = { workspace = true }
 tokio = { workspace = true }
@@ -73,11 +72,11 @@ rustls = { workspace = true }
 tonic = { workspace = true }
 tonic-prost = "^0.14"
 uuid = { workspace = true }
-reflink-copy = "0.1.29"
-rayon = { version = "1.11" }
+reflink-copy = "0.1.34"
+rayon = { version = "1.12" }
 libc = "0.2"
 sysinfo = { workspace = true }
-cron = "0.15.0"
+cron = "0.17.0"
 tar = { workspace = true }
 mdns-sd = { workspace = true, optional = true }
 
@@ -88,7 +87,7 @@ libm = "^0.2"
 posix-acl = { version = "^1.2", optional = true }
 
 [target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies]
-xattr = { version = "^1.6", optional = true }
+xattr = { version = "^1.7", optional = true }
 
 [dev-dependencies]
 test-log = "^0.2"

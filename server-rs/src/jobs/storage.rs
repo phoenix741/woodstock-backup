@@ -1,6 +1,12 @@
-use apalis_redis::{connect, Config as RedisConfig, RedisStorage};
+use apalis::{
+    layers::{retry::RetryPolicy, WorkerBuilderExt},
+    prelude::*,
+};
+use apalis_redis::{Config as RedisConfig, RedisStorage};
 use eyre::Result;
+use serde::{de::DeserializeOwned, Serialize};
 use std::time::Duration;
+use woodstock::utils::redis_connection::connection_manager;
 
 use crate::jobs::types::{
     ArchiveJobData, BackupQueueJob, MaintenanceJobData, QueueName, RestoreJobData, ScheduleQueueJob,
@@ -43,6 +49,51 @@ const ORPHAN_TIMEOUT_LONG: Duration = Duration::from_secs(3_600); // 1 hour
 /// where a re-enqueue does occur.
 const ORPHAN_TIMEOUT_MAINTENANCE: Duration = Duration::from_secs(43_200); // 12 hours
 
+/// In-process retries of a failing job.
+const RETRIES: usize = 3;
+
+/// Total executions of a failing job before it is moved to the dead set.
+/// Apalis would otherwise redeliver it up to 25 times.
+const MAX_ATTEMPTS: usize = RETRIES + 1;
+
+/// Opens the queue `queue`.
+///
+/// Jobs of a worker silent for longer than `orphaned_after` are handed to
+/// another worker of the same queue.
+///
+/// # Errors
+/// Fails if the Redis server cannot be reached.
+pub async fn queue_storage<T>(
+    redis_url: &str,
+    queue: &str,
+    orphaned_after: Duration,
+) -> Result<RedisStorage<T>> {
+    let missed_heartbeats = orphaned_after.as_secs() / KEEP_ALIVE.as_secs();
+    let config = RedisConfig::default()
+        .queue(queue)
+        .heartbeat_interval(KEEP_ALIVE)
+        .missed_heartbeats(usize::try_from(missed_heartbeats)?.max(2));
+    let conn = connection_manager(redis::Client::open(redis_url)?).await?;
+    Ok(RedisStorage::new(conn).with_config(config))
+}
+
+/// Pushes a job and returns its id, which also identifies it in the progress
+/// snapshots.
+///
+/// # Errors
+/// Fails if the job cannot be written to Redis.
+pub async fn enqueue<T>(storage: &mut RedisStorage<T>, job: T) -> Result<String>
+where
+    T: Serialize + DeserializeOwned + Send + Sync + Unpin + 'static,
+{
+    let id = ulid::Ulid::generate().to_string();
+    let task = TaskBuilder::new(job)
+        .task_id(TaskId::from_string(id.clone()))
+        .max_attempts(MAX_ATTEMPTS)
+        .build();
+    storage.push_task(task).await?;
+    Ok(id)
+}
 #[derive(Clone)]
 pub struct ApalisRedisStorage {
     pub schedule_storage: RedisStorage<ScheduleQueueJob>,
@@ -53,68 +104,72 @@ pub struct ApalisRedisStorage {
 }
 
 impl ApalisRedisStorage {
+    /// Opens the five job queues.
+    ///
+    /// # Errors
+    /// Fails if the Redis server cannot be reached.
     pub async fn new(redis_url: &str) -> Result<Self> {
-        let conn_schedule = connect(redis_url).await?;
-        let conn_backup = connect(redis_url).await?;
-        let conn_interactive = connect(redis_url).await?;
-        let conn_maintenance = connect(redis_url).await?;
-        let conn_archive = connect(redis_url).await?;
-
-        // Schedule jobs are quick dispatchers — short orphan timeout is fine.
-        let schedule_storage: RedisStorage<ScheduleQueueJob> = RedisStorage::new_with_config(
-            conn_schedule,
-            RedisConfig::default()
-                .set_namespace(QueueName::Schedule.as_str())
-                .set_keep_alive(KEEP_ALIVE)
-                .set_reenqueue_orphaned_after(ORPHAN_TIMEOUT_QUICK),
-        );
-        // Backup jobs stream large amounts of data over gRPC and can run for many hours.
-        // The orphan timeout is aligned with DEFAULT_BACKUP_TIMEOUT_SECS to prevent
-        // Apalis from re-enqueuing a job that is still actively transferring data.
-        let backup_storage: RedisStorage<BackupQueueJob> = RedisStorage::new_with_config(
-            conn_backup,
-            RedisConfig::default()
-                .set_namespace(QueueName::Backup.as_str())
-                .set_keep_alive(KEEP_ALIVE)
-                .set_reenqueue_orphaned_after(ORPHAN_TIMEOUT_LONG),
-        );
-        // Restore jobs also stream large datasets over gRPC — same timeout as backup.
-        let interactive_storage: RedisStorage<RestoreJobData> = RedisStorage::new_with_config(
-            conn_interactive,
-            RedisConfig::default()
-                .set_namespace(QueueName::Interactive.as_str())
-                .set_keep_alive(KEEP_ALIVE)
-                .set_reenqueue_orphaned_after(ORPHAN_TIMEOUT_LONG),
-        );
-        // Maintenance jobs (fsck, cleanup_refcnt) scan the full pool and can run for hours.
-        // We use ORPHAN_TIMEOUT_MAINTENANCE (12h) instead of ORPHAN_TIMEOUT_LONG (1h) so that
-        // a host suspended for less than 12h does not trigger a duplicate fsck run.
-        // A CancellationToken in PoolLockRedis provides a second line of defence if a
-        // re-enqueue does occur.
-        let maintenance_storage: RedisStorage<MaintenanceJobData> = RedisStorage::new_with_config(
-            conn_maintenance,
-            RedisConfig::default()
-                .set_namespace(QueueName::Maintenance.as_str())
-                .set_keep_alive(KEEP_ALIVE)
-                .set_reenqueue_orphaned_after(ORPHAN_TIMEOUT_MAINTENANCE),
-        );
-
-        // Archive jobs stream a whole host's latest backup out of the pool onto
-        // external media — comparable cost/duration to backup/restore.
-        let archive_storage: RedisStorage<ArchiveJobData> = RedisStorage::new_with_config(
-            conn_archive,
-            RedisConfig::default()
-                .set_namespace(QueueName::Archive.as_str())
-                .set_keep_alive(KEEP_ALIVE)
-                .set_reenqueue_orphaned_after(ORPHAN_TIMEOUT_LONG),
-        );
+        let schedule = QueueName::Schedule.as_str();
+        let backup = QueueName::Backup.as_str();
+        let interactive = QueueName::Interactive.as_str();
+        let maintenance = QueueName::Maintenance.as_str();
+        let archive = QueueName::Archive.as_str();
 
         Ok(Self {
-            schedule_storage,
-            backup_storage,
-            interactive_storage,
-            maintenance_storage,
-            archive_storage,
+            // Schedule jobs are quick dispatchers — short orphan timeout is fine.
+            schedule_storage: queue_storage(redis_url, schedule, ORPHAN_TIMEOUT_QUICK).await?,
+            // Backup and restore jobs stream large datasets over gRPC; the long
+            // timeout keeps Apalis from re-enqueuing a job still transferring data.
+            backup_storage: queue_storage(redis_url, backup, ORPHAN_TIMEOUT_LONG).await?,
+            interactive_storage: queue_storage(redis_url, interactive, ORPHAN_TIMEOUT_LONG).await?,
+            maintenance_storage: queue_storage(redis_url, maintenance, ORPHAN_TIMEOUT_MAINTENANCE)
+                .await?,
+            // Archive jobs stream whole hosts to external media — comparable
+            // cost and duration to backup and restore.
+            archive_storage: queue_storage(redis_url, archive, ORPHAN_TIMEOUT_LONG).await?,
         })
     }
+}
+
+/// Middleware shared by every worker: retries, panic isolation and concurrency.
+pub type WorkerLayers = tower::layer::util::Stack<
+    apalis::layers::catch_panic::CatchPanicLayer<
+        fn(&Box<dyn std::any::Any + Send>) -> AbortError,
+        AbortError,
+    >,
+    tower::layer::util::Stack<
+        tower::retry::RetryLayer<RetryPolicy>,
+        tower::layer::util::Stack<
+            tower::limit::ConcurrencyLimitLayer,
+            tower::layer::util::Identity,
+        >,
+    >,
+>;
+
+/// How often an idle worker looks for a new job. Apalis 1.x otherwise only
+/// looks on each heartbeat, i.e. every `KEEP_ALIVE`.
+const POLL_INTERVAL: Duration = Duration::from_millis(100);
+
+/// A queue polled every `POLL_INTERVAL`.
+pub type PolledStorage<T> =
+    apalis::prelude::PollWith<RedisStorage<T>, apalis::prelude::IntervalStrategy>;
+
+/// Starts building a worker consuming `storage`, `concurrency` jobs at a time.
+///
+/// The worker name gets a random suffix: Apalis refuses a name that is already
+/// registered, and several `job_worker` processes may consume the same queue.
+pub fn worker_builder<T>(
+    name: &str,
+    storage: RedisStorage<T>,
+    concurrency: usize,
+) -> WorkerBuilder<T, PolledStorage<T>, WorkerLayers>
+where
+    T: Serialize + DeserializeOwned + Send + Sync + Unpin + 'static,
+{
+    WorkerBuilder::new(format!("{name}-{}", ulid::Ulid::generate()))
+        .backend(storage.poll_with_interval(POLL_INTERVAL))
+        // Outermost, so that the retries of a job stay within its slot
+        .concurrency(concurrency)
+        .retry(RetryPolicy::retries(RETRIES))
+        .catch_panic()
 }
