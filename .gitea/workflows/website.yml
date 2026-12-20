@@ -1,7 +1,7 @@
 name: Website
 
 env:
-  NODE_VERSION: 24.24.0
+  NODE_VERSION: 26.15.1
 
 permissions:
   contents: read
