@@ -54,7 +54,8 @@ _artifact_zip() {
 # Populate $PKG_DIR with:
 #   deb/*.deb              Debian packages
 #   pkg/*.pkg              FreeBSD packages
-#   windows/*.exe          Windows agent binaries
+#   windows/*.exe          Windows binaries (portable archive)
+#   windows/*.msi          Windows agent installer
 artifacts_prepare() {
     PKG_DIR="${RUN_DIR}/packages"
     local work="${RUN_DIR}/artifacts"
@@ -75,6 +76,10 @@ artifacts_prepare() {
     [[ -n "${inner}" ]] || die "no inner zip in the Windows artifact"
     unzip -qo "${inner}" -d "${PKG_DIR}/windows"
 
+    if [[ " ${CLIENTS} " == *" windows "* ]]; then
+        unzip -qo "$(_artifact_zip msi-windows "${work}")" -d "${PKG_DIR}/windows"
+    fi
+
     # Locally built packages win over the CI ones, so a fix can be validated
     # before it is pushed. Matching is by package name, not file name, since the
     # version differs between a local build and the CI artifact.
@@ -91,7 +96,7 @@ artifacts_prepare() {
     local n_deb n_pkg
     n_deb="$(find "${PKG_DIR}/deb" -name '*.deb' | wc -l)"
     n_pkg="$(find "${PKG_DIR}/pkg" -name '*.pkg' | wc -l)"
-    log "packages ready: ${n_deb} .deb, ${n_pkg} .pkg, agent $(ls "${PKG_DIR}/windows/ws_client_daemon.exe" 2>/dev/null && echo present || echo MISSING)"
+    log "packages ready: ${n_deb} .deb, ${n_pkg} .pkg, $(find "${PKG_DIR}/windows" -name '*.msi' | wc -l) .msi"
 
     export PKG_DIR
 }

@@ -247,14 +247,15 @@ provision() {
 
         # Windows takes a different route end to end: PowerShell rather than a
         # shell script, no lab-net script (images/packer/windows/cd/setup.ps1
-        # configured the NIC by MAC at image build time), and only the .exe it
-        # needs.
+        # configured the NIC by MAC at image build time), and only the Windows
+        # packages.
         if [[ "${client}" == "windows" ]]; then
             ssh_run windows 'New-Item -ItemType Directory -Force -Path C:\packages\windows | Out-Null' >/dev/null
             scp_to windows "${PKG_DIR}/windows" 'C:/packages/'
             scp_to windows "${E2E_DIR}/data/gen-testdata.ps1" 'C:/packages/'
             scp_to windows "${E2E_DIR}/data/gen-checksums.ps1" 'C:/packages/'
             scp_to windows "${E2E_DIR}/provision/client-windows.ps1" 'C:/packages/provision.ps1'
+            scp_to windows "${E2E_DIR}/provision/windows-msi.ps1" 'C:/packages/'
 
             # Generating ~200 MiB of incompressible test data is the slow part,
             # and PowerShell is no faster at it than dd — hence the wide margin.

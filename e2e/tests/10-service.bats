@@ -120,34 +120,7 @@ load test_helper
     skip "before enrollment it has no certificates — verified in 30-certs"
 }
 
-# ─── Windows client (SCM) ─────────────────────────────────────────────────────
-
-@test "the service starts automatically (windows)" {
-    skip_unless_client windows
-    run ssh_run windows "(Get-Service woodstock_client_daemon).StartType"
-    assert_output "Automatic"
-}
-
-# LocalSystem, like the root the Unix agents run as: the agent has to read
-# arbitrary files and drive VSS.
-@test "the service runs as LocalSystem (windows)" {
-    skip_unless_client windows
-    run ssh_run windows "(Get-CimInstance Win32_Service -Filter \"Name='woodstock_client_daemon'\").StartName"
-    assert_output --partial "LocalSystem"
-}
-
-# install-service adds it (client-rs/src/winfirewall.rs); without it the
-# server's gRPC connection is dropped before the agent ever sees it.
-@test "the firewall rule for port 3657 exists (windows)" {
-    skip_unless_client windows
-    run ssh_run windows "if (-not (Get-NetFirewallRule | Where-Object DisplayName -match 'oodstock')) { exit 1 }"
-    assert_success
-}
-
-@test "the windows agent is active" {
-    skip_unless_client windows
-    skip "before enrollment it has no certificates — verified in 30-certs"
-}
+# The Windows service is checked in 35-windows-msi, once the MSI is installed.
 
 # ─── FreeBSD server (rc.d) ───────────────────────────────────────────────────
 

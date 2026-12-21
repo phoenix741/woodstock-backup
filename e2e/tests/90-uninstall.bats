@@ -194,6 +194,50 @@ setup_file() {
     assert_success
 }
 
+# ── Windows client ────────────────────────────────────────────────────────────
+
+@test "uninstalling the MSI removes the service and the programs (windows)" {
+    skip_unless_client windows
+    run windows_msi -Action uninstall -Log 'C:\enroll\uninstall.log'
+    scp_from windows 'C:/enroll/uninstall.log' "${RUN_DIR}/logs/msi-uninstall.log" || true
+    assert_not_infra_failure
+    assert_success
+    run ssh_run windows "if (Get-Service woodstock_client_daemon -ErrorAction SilentlyContinue) { 'service' }; if (Get-Process ws_client_daemon -ErrorAction SilentlyContinue) { 'process' }; if (Test-Path 'C:\\Program Files\\Woodstock Backup\\ws_client_daemon.exe') { 'program' }; if (Get-NetFirewallRule -DisplayName 'Woodstock Client Daemon' -ErrorAction SilentlyContinue) { 'firewall' }"
+    assert_output ""
+    state_set msi_uninstall_ok windows 1
+}
+
+@test "uninstalling the MSI preserves the configuration (windows)" {
+    skip_unless_client windows
+    [[ "$(state_get msi_uninstall_ok windows 0)" == "1" ]] || skip "uninstall failed"
+    run ssh_run windows "if (-not ((Test-Path 'C:\\ProgramData\\Woodstock\\config.yaml') -and (Test-Path 'C:\\ProgramData\\Woodstock\\rootCA.pem'))) { exit 1 }"
+    assert_success
+}
+
+# Default options this time: automatic updates are on, so the task must exist.
+@test "a default installation schedules the updater (windows)" {
+    skip_unless_client windows
+    [[ "$(state_get msi_uninstall_ok windows 0)" == "1" ]] || skip "uninstall failed"
+    run windows_msi -Action install -Msi 'C:\enroll\agent.msi' -Log 'C:\enroll\reinstall.log'
+    scp_from windows 'C:/enroll/reinstall.log' "${RUN_DIR}/logs/msi-reinstall.log" || true
+    assert_not_infra_failure
+    assert_success
+    run ssh_run windows "(Get-ScheduledTask -TaskName WoodstockClientUpdater).Actions.Execute"
+    assert_output 'C:\Program Files\Woodstock Backup\ws_client_updater.exe'
+    state_set msi_reinstall_ok windows 1
+}
+
+@test "uninstalling with REMOVEDATA=1 deletes everything (windows)" {
+    skip_unless_client windows
+    [[ "$(state_get msi_reinstall_ok windows 0)" == "1" ]] || skip "reinstall failed"
+    run windows_msi -Action uninstall -Options REMOVEDATA=1 -Log 'C:\enroll\remove.log'
+    scp_from windows 'C:/enroll/remove.log' "${RUN_DIR}/logs/msi-remove.log" || true
+    assert_not_infra_failure
+    assert_success
+    run ssh_run windows "if (Test-Path 'C:\\ProgramData\\Woodstock') { 'data' }; if (Get-ScheduledTask -TaskName WoodstockClientUpdater -ErrorAction SilentlyContinue) { 'task' }"
+    assert_output ""
+}
+
 # ── Server ─────────────────────────────────────────────────────────────────────
 
 @test "apt remove woodstock-server" {

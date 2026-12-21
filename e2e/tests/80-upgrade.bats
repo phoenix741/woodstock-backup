@@ -15,7 +15,7 @@
 #
 # The reinstall itself is the shared precondition for every check below, not
 # an assertion in its own right, so it runs once per client in setup_file.
-# Windows has no package, so it is skipped entirely, like the original script.
+# Windows goes through a real version change instead, see the end of the file.
 
 load test_helper
 
@@ -140,4 +140,84 @@ setup_file() {
 # default config. Out of scope here: the harness installs the CI artifacts.
 @test "dpkg merge prompt if delivered default also changes" {
     skip "exige un second paquet construit localement, non couvert par les artefacts CI"
+}
+
+# ─── Windows ─────────────────────────────────────────────────────────────────
+# The upgrade the updater performs: a newer MSI handed to msiexec with the same
+# options. The newer versions are derived from the MSI under test
+# (provision/windows-msi.ps1), so they carry the same programs.
+#
+# Not covered: the updater finding and downloading a release, whose address is
+# built into the program.
+
+@test "the MSI upgrades the agent to a newer version (windows)" {
+    skip_unless_client windows
+    local marker="e2e-upgrade-marker-windows"
+    run ssh_run windows "Add-Content -Path 'C:\\ProgramData\\Woodstock\\config.yaml' -Value '# ${marker}' -Encoding Ascii"
+    assert_success
+
+    run windows_msi -Action derive -Msi 'C:\enroll\agent.msi' -Out 'C:\enroll\newer.msi' -Bump 1
+    assert_success
+    state_set msi_newer windows "${output}"
+
+    run windows_msi -Action install -Msi 'C:\enroll\newer.msi' -Log 'C:\enroll\upgrade.log'
+    scp_from windows 'C:/enroll/upgrade.log' "${RUN_DIR}/logs/msi-upgrade.log" || true
+    assert_not_infra_failure
+    assert_success
+
+    # A single entry: the old version is gone, not installed side by side.
+    run windows_installed_versions
+    assert_output "$(state_get msi_newer windows)"
+    state_set msi_upgrade_ok windows 1
+}
+
+@test "the agent runs after the upgrade (windows)" {
+    skip_unless_client windows
+    [[ "$(state_get msi_upgrade_ok windows 0)" == "1" ]] || skip "upgrade failed"
+    run retry 60 3 ssh_run windows "$(client_status_cmd windows)"
+    assert_not_infra_failure
+    assert_success
+}
+
+@test "the upgrade keeps the configuration and the certificates (windows)" {
+    skip_unless_client windows
+    [[ "$(state_get msi_upgrade_ok windows 0)" == "1" ]] || skip "upgrade failed"
+    run ssh_run windows "if (-not (Select-String -Quiet -SimpleMatch 'e2e-upgrade-marker-windows' 'C:\\ProgramData\\Woodstock\\config.yaml')) { exit 1 }; if (-not (Test-Path 'C:\\ProgramData\\Woodstock\\rootCA.pem')) { exit 1 }"
+    assert_success
+}
+
+@test "the upgrade remembers that automatic updates are off (windows)" {
+    skip_unless_client windows
+    [[ "$(state_get msi_upgrade_ok windows 0)" == "1" ]] || skip "upgrade failed"
+    run ssh_run windows "if (Get-ScheduledTask -TaskName WoodstockClientUpdater -ErrorAction SilentlyContinue) { exit 1 }"
+    assert_success
+}
+
+# The reason the MSI exists (docs/adr/0001): a release whose agent cannot start
+# must leave the previous one in place and running.
+@test "a release that cannot start is rolled back (windows)" {
+    skip_unless_client windows
+    [[ "$(state_get msi_upgrade_ok windows 0)" == "1" ]] || skip "upgrade failed"
+    run windows_msi -Action derive -Msi 'C:\enroll\agent.msi' -Out 'C:\enroll\broken.msi' -Bump 2 -BreakService
+    assert_success
+
+    run windows_msi -Action install -Msi 'C:\enroll\broken.msi' -Log 'C:\enroll\rollback.log'
+    scp_from windows 'C:/enroll/rollback.log' "${RUN_DIR}/logs/msi-rollback.log" || true
+    assert_not_infra_failure
+    # 1603 truncated to the 8 bits of an ssh exit status is ambiguous: read it.
+    assert_output --partial "msiexec exit code: 1603"
+
+    run windows_installed_versions
+    assert_output "$(state_get msi_newer windows)"
+}
+
+@test "the previous agent runs again after the rollback (windows)" {
+    skip_unless_client windows
+    [[ "$(state_get msi_upgrade_ok windows 0)" == "1" ]] || skip "upgrade failed"
+    run retry 60 3 ssh_run windows "$(client_status_cmd windows)"
+    assert_not_infra_failure
+    assert_success
+    run ssh_run windows "(Get-CimInstance Win32_Service -Filter \"Name='woodstock_client_daemon'\").PathName"
+    assert_output --partial "run-service"
+    refute_output --partial "e2e-broken-release"
 }

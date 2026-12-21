@@ -31,10 +31,14 @@ _enroll() {
     cfg_dir="$(client_config_dir "${client}")"
     if [[ "${client}" == "windows" ]]; then
         scp_to windows "${bundle}" 'C:/agent-bundle.zip'
-        ps_script windows <<PS >/dev/null
-Expand-Archive -Path 'C:\agent-bundle.zip' -DestinationPath '${cfg_dir}' -Force
-$(client_restart_cmd "${client}")
-PS
+        # The user flow: the MSI next to the content of the bundle, which it
+        # imports. AUTOUPDATE=0 keeps the updater from replacing the agent under
+        # test by a published release.
+        ssh_run windows "Expand-Archive -Path 'C:\\agent-bundle.zip' -DestinationPath 'C:\\enroll' -Force; Copy-Item 'C:\\packages\\windows\\*.msi' 'C:\\enroll\\agent.msi'" >/dev/null
+        mkdir -p "${RUN_DIR}/logs"
+        windows_msi -Action install -Msi 'C:\enroll\agent.msi' -Options AUTOUPDATE=0 -Log 'C:\enroll\install.log' \
+            > "${RUN_DIR}/msi-install.txt" 2>&1 || true
+        scp_from windows 'C:/enroll/install.log' "${RUN_DIR}/logs/msi-install.log" || true
     else
         scp_to "${client}" "${bundle}" /tmp/agent-bundle.zip
         local acl_line="acl: true"
@@ -337,16 +341,26 @@ setup_file() {
 }
 
 # ─── Windows bundle ──────────────────────────────────────────────────────────
-# `?client=windows` fetches the agent binary from the Gitea release assets and
-# silently ships a bundle without it on failure (hosts.rs catches and skips),
-# so check explicitly rather than assume.
+# `?client=windows` fetches the MSI from the Gitea release of the server version
+# and silently ships a bundle without it on failure (hosts.rs catches and
+# skips), so check explicitly rather than assume. A build of a version that was
+# published without MSI has nothing to fetch: that case is skipped, not hidden.
 
-@test "the bundle ?client=windows includes ws_client_daemon.exe" {
+@test "the bundle ?client=windows includes the MSI" {
     skip_unless_client windows
+    local version url
+    version="$(basename "$(pkg_one "${PKG_DIR}/deb" 'woodstock-server_*.deb')")"
+    version="${version#woodstock-server_}"
+    version="${version%%-*}"
+    url="https://gogs.shadoware.org/ShadowareOrg/woodstock-backup/releases/download/v${version/\~/-}/woodstock-agent-x86_64-pc-windows-msvc.msi"
+    if [[ "$(curl -sSL -o /dev/null -w '%{http_code}' "${url}")" == "404" ]]; then
+        skip "release v${version/\~/-} was published without MSI"
+    fi
+
     local win_bundle="${RUN_DIR}/bundle-windows-check.zip"
     run curl -fsS -H "Host: ${IP_SERVER}:3000" \
         "${API}/hosts/$(client_hostname windows)/client?client=windows" -o "${win_bundle}"
     assert_success
-    run unzip -l "${win_bundle}" -- ws_client_daemon.exe
+    run unzip -l "${win_bundle}" -- woodstock-agent-x86_64-pc-windows-msvc.msi
     assert_success
 }

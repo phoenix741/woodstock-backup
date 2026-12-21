@@ -202,8 +202,7 @@ vm_os() {
 client_status_cmd() {
     case "$1" in
         freebsd) echo "service woodstock_client status" ;;
-        # The service registered by `ws_client_daemon install-service`
-        # (client-rs/src/winserv.rs, SERVICE_NAME).
+        # The service the MSI installs (client-rs/wix/main.wxs, ServiceName).
         windows) echo "if ((Get-Service woodstock_client_daemon).Status -ne 'Running') { exit 1 }" ;;
         *)       echo "systemctl is-active --quiet woodstock-client" ;;
     esac
@@ -228,6 +227,19 @@ client_restart_cmd() {
         windows) echo "Stop-Service woodstock_client_daemon -Force -ErrorAction SilentlyContinue; Start-Sleep -Seconds 2; Stop-Process -Name ws_client_daemon -Force -ErrorAction SilentlyContinue; Start-Sleep -Seconds 3; Start-Service woodstock_client_daemon" ;;
         *)       echo "systemctl restart woodstock-client" ;;
     esac
+}
+
+# Run provision/windows-msi.ps1 in the Windows guest, and return its exit code
+# (the one of msiexec). Installing waits for the service, hence the allowance.
+# Usage: windows_msi -Action install -Msi 'C:\x.msi' -Log 'C:\x.log'
+windows_msi() {
+    SSH_TIMEOUT=$(( SSH_TIMEOUT * 4 )) \
+    ssh_run windows "powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File C:\\packages\\windows-msi.ps1 $*; exit \$LASTEXITCODE"
+}
+
+# Installed agent, as Windows lists it: one version per line.
+windows_installed_versions() {
+    ssh_run windows "Get-ItemProperty 'HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*' | Where-Object DisplayName -eq 'Woodstock Client Daemon' | ForEach-Object DisplayVersion"
 }
 
 # Number of files recorded by the newest completed backup.

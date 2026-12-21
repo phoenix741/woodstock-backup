@@ -32,7 +32,7 @@ cp e2e.conf.example e2e.conf     # adjust ISO paths
 
 Packages to test are read from `artifacts/`: place CI artifact zips there
 (`debian-packages.zip`, `freebsd-packages.zip`,
-`binaries-windows.zip`). To download them automatically from a
+`binaries-windows.zip`, `msi-windows.zip`). To download them automatically from a
 Gitea run:
 
 ```bash
@@ -252,13 +252,13 @@ These behaviors trip up naive scripts; they are documented where they are worked
   `/var/db/woodstock`. What survives — and what truly distinguishes
   `pkg delete` from `apt purge` — are files created after
   installation: `config.yaml` and enrollment certificates.
-- **The Windows MSI is not covered yet**: the tests use a bare `ws_client_daemon.exe`,
-  and the agent registers itself as a service via its
-  `install-service` subcommand. This reads `config.yaml` **before** processing the
-  subcommand — so a file must already exist — and writes
-  `--config-dir` into the service command line. Without this `--config-dir`,
-  the service would run as LocalSystem and look for config in
-  `%APPDATA%\woodstock` of the system profile.
+- **The Windows MSI is installed at enrollment, not during provisioning.** It
+  rolls back when the service cannot start, and the service needs the
+  certificates: `tests/30-certs.bats` runs it next to the content of the
+  enrollment bundle, which it imports. `80-upgrade` derives newer versions from
+  the MSI under test (`provision/windows-msi.ps1`), one of them unable to start
+  to check the rollback. The updater itself (finding and downloading a release)
+  is not covered: its address is built into the program.
 - **Windows client declares two shares.** `NTUSER.DAT` is held open
   by the interactive session: finding it in the manifest is the
   strongest proof that VSS actually worked. But it lives in
@@ -301,10 +301,9 @@ These behaviors trip up naive scripts; they are documented where they are worked
 - **Windows output lines end in CRLF.** `ssh_run` strips carriage returns for the
   windows role, otherwise any exact comparison fails with
   "expected 'Automatic', got 'Automatic'".
-- **A `ws_client_daemon.exe` importing `VCRUNTIME140.dll`** does not start on a
-  bare Windows system: any invocation dies with `0xC0000135` with no message.
-  The C runtime is now linked statically (`.cargo/config.toml`), which `dumpbin`
-  confirms on a local build; it remains to be checked on a bare system.
+- **The Windows guest has no Visual C++ runtime, on purpose.** A program that
+  imports `VCRUNTIME140.dll` dies there with `0xC0000135` and no message, and
+  makes the MSI fail with 1603. The C runtime must be linked statically.
 
 ## Status
 
@@ -313,7 +312,7 @@ These behaviors trip up naive scripts; they are documented where they are worked
 | 1 | Foundation, Debian image, Debian server and client, tests `00`→`70` | **done** |
 | 2 | FreeBSD (server and client) | **done** |
 | 3 | Windows (client, VSS, `NTUSER.DAT`) | **done** |
-| 4 | Cross-matrix, `80-upgrade`, `90-uninstall` | **done** (Windows excluded from `80`/`90` — no package) |
+| 4 | Cross-matrix, `80-upgrade`, `90-uninstall` | **done** |
 | 5 | Golden images migrated to Packer (`images/packer/`) | **done for all three platforms** — Windows required a real vTPM (`vtpm`/`tpm_device_type`, native fields of the plugin) for `boot_command` to reliably pass; `lib/qemu.sh` provides the same TPM at runtime (see "Golden Images" above) |
 | 6 | Runner migrated to bats-core (`tests/*.bats`) | **done** |
 
