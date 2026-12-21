@@ -275,7 +275,7 @@ jobs:
           # updater) would start on a Windows without the Visual C++
           # Redistributable.
           $failed = $false
-          foreach ($name in "ws_client_daemon.exe", "ws_client_updater.exe") {
+          foreach ($name in "ws_client_daemon.exe", "ws_client_updater.exe", "ws_client_console.exe") {
             $exe = "target/${{ matrix.target }}/release/$name"
             $deps = & $dumpbin /dependents $exe
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

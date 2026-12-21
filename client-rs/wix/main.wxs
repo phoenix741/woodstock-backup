@@ -165,6 +165,15 @@
                         Type='string'
                         Value='[AUTOUPDATE]'/>
                 </Component>
+
+                <Component Id='ClientConsoleExe' Guid='*' Bitness='always64'>
+                    <File
+                        Id='ClientConsoleExeFile'
+                        Name='ws_client_console.exe'
+                        DiskId='1'
+                        Source='$(var.CargoTargetBinDir)\ws_client_console.exe'
+                        KeyPath='yes'/>
+                </Component>
             </Directory>
         </StandardDirectory>
 
@@ -270,6 +279,7 @@
 
             <ComponentRef Id='ClientDaemonExe'/>
             <ComponentRef Id='ClientUpdaterExe'/>
+            <ComponentRef Id='ClientConsoleExe'/>
             <ComponentRef Id='DataFolder'/>
         </Feature>
 

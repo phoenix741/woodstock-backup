@@ -29,6 +29,13 @@ load test_helper
     assert_output "2.1.999"
 }
 
+@test "the console is deployed and starts (windows)" {
+    skip_unless_client windows
+    run ssh_run windows "& 'C:\\Program Files\\Woodstock Backup\\ws_client_console.exe' --version"
+    assert_success
+    assert_output --partial "2."
+}
+
 @test "the MSI imports the configuration placed next to it (windows)" {
     skip_unless_client windows
     run ssh_run windows "if ((Get-FileHash 'C:\\enroll\\rootCA.pem').Hash -ne (Get-FileHash 'C:\\ProgramData\\Woodstock\\rootCA.pem').Hash) { exit 1 }; if (-not (Test-Path 'C:\\ProgramData\\Woodstock\\config.yaml')) { exit 1 }"
