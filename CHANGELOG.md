@@ -1,3 +1,23 @@
+# [2.1.0-alpha.21](https://gogs.shadoware.org/ShadowareOrg/woodstock-backup/compare/v2.1.0-alpha.20...v2.1.0-alpha.21) (2026-12-21)
+
+
+### Bug Fixes
+
+* **agent:** add glossary, claude, agents doc ([5ba921c](https://gogs.shadoware.org/ShadowareOrg/woodstock-backup/commit/5ba921c223084c4a4aba5b2a170ff3a98d55e51d))
+* **ci:** 🐛 install git-lfs before checkout in website workflow ([9a0d182](https://gogs.shadoware.org/ShadowareOrg/woodstock-backup/commit/9a0d182dcc8c30a981e4c19d5882c823305a4f89))
+* **ci:** 🐛 run website job in the act runner's Docker-enabled image ([fb77688](https://gogs.shadoware.org/ShadowareOrg/woodstock-backup/commit/fb776888de29d492ab1ead225a2e375aa21da917))
+* **client:** 🐛 run the weekly update check outside the async runtime ([7427ba3](https://gogs.shadoware.org/ShadowareOrg/woodstock-backup/commit/7427ba35eab03f9776f2ae1d2ea0c6cfc5768678)), closes [#129](https://gogs.shadoware.org/ShadowareOrg/woodstock-backup/issues/129)
+* **deps:** 🐛 allow the ring provider deprecated by rustls 0.23.49 ([22ec667](https://gogs.shadoware.org/ShadowareOrg/woodstock-backup/commit/22ec667737e9b5bfbef59eeefcf9bf58cbcfa933)), closes [#129](https://gogs.shadoware.org/ShadowareOrg/woodstock-backup/issues/129)
+* **jobs:** 🐛 keep the retries of a job within its concurrency slot ([4002e3a](https://gogs.shadoware.org/ShadowareOrg/woodstock-backup/commit/4002e3a42457c9f0afbd14f9b974c743205abf52)), closes [#129](https://gogs.shadoware.org/ShadowareOrg/woodstock-backup/issues/129)
+* **jobs:** 🐛 restart a failed worker without stalling the others ([2b11eb3](https://gogs.shadoware.org/ShadowareOrg/woodstock-backup/commit/2b11eb3a515dd7576a11623b36aa089cccaeed6e)), closes [#129](https://gogs.shadoware.org/ShadowareOrg/woodstock-backup/issues/129)
+* **windows:** 🐛 link the C runtime statically in the release build ([8316bf6](https://gogs.shadoware.org/ShadowareOrg/woodstock-backup/commit/8316bf6e45098ed66a4a2b55ef48221931cef035)), closes [#124](https://gogs.shadoware.org/ShadowareOrg/woodstock-backup/issues/124)
+
+
+### Features
+
+* **agent:** ✨ install and update the Windows agent through an MSI ([3cba970](https://gogs.shadoware.org/ShadowareOrg/woodstock-backup/commit/3cba970dd1af49d716b446f398ac074363dc6764)), closes [#124](https://gogs.shadoware.org/ShadowareOrg/woodstock-backup/issues/124)
+* **agent:** ✨ install the client console with the MSI ([a1396f7](https://gogs.shadoware.org/ShadowareOrg/woodstock-backup/commit/a1396f717be195cde32721b20dbd9fe0cca23beb)), closes [#124](https://gogs.shadoware.org/ShadowareOrg/woodstock-backup/issues/124)
+
 # [2.1.0-alpha.20](https://gogs.shadoware.org/ShadowareOrg/woodstock-backup/compare/v2.1.0-alpha.19...v2.1.0-alpha.20) (2026-09-12)
 
 
