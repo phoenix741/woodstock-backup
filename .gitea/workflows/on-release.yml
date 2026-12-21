@@ -320,8 +320,9 @@ jobs:
       # WiX is a .NET tool, pinned in .config/dotnet-tools.json. Its binaries are
       # covered by the OSMF EULA, accepted here by `-acceptEula` (see
       # docs/adr/0002).
+      # Also built for pull requests, so that the MSI can be tested before merging.
       - name: Setup .NET (WiX)
-        if: matrix.os == 'windows-latest' && github.event_name == 'push'
+        if: matrix.os == 'windows-latest'
         uses: actions/setup-dotnet@v4
         env:
           # The default folder, under Program Files, needs elevation.
@@ -330,7 +331,7 @@ jobs:
           dotnet-version: 10.0.x
 
       - name: Install WiX Toolset
-        if: matrix.os == 'windows-latest' && github.event_name == 'push'
+        if: matrix.os == 'windows-latest'
         run: |
           dotnet tool restore
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -342,13 +343,19 @@ jobs:
         shell: pwsh
 
       - name: Build MSI
-        if: matrix.os == 'windows-latest' && github.event_name == 'push' &&
-          needs.prerelease.outputs.next_version != ''
+        if: matrix.os == 'windows-latest'
         run: |
           # Windows Installer compares three numbers only: the updater encodes
           # the version, and fails beyond what the encoding can hold.
           $release = "../target/${{ matrix.target }}/release"
-          $msiVersion = & "$release/ws_client_updater.exe" msi-version ${{ needs.prerelease.outputs.next_version }}
+          $version = "${{ needs.prerelease.outputs.next_version }}"
+          if (-not $version) {
+            # No release is being prepared (pull request): version of the crate.
+            $metadata = cargo metadata --no-deps --format-version 1
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $version = ($metadata | ConvertFrom-Json).packages.Where({ $_.name -eq "woodstock-client-rs" }).version
+          }
+          $msiVersion = & "$release/ws_client_updater.exe" msi-version $version
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $msi = "../target/wix/woodstock-agent-${{ matrix.target }}.msi"
           dotnet wix build -acceptEula wix7 wix/main.wxs -arch x64 -d "Version=$msiVersion" -d "CargoTargetBinDir=$release" -ext WixToolset.Util.wixext -ext WixToolset.Firewall.wixext -ext WixToolset.UI.wixext -pdbtype none -o $msi
@@ -360,8 +367,7 @@ jobs:
         shell: pwsh
 
       - name: Upload MSI artifact
-        if: matrix.os == 'windows-latest' && github.event_name == 'push' &&
-          needs.prerelease.outputs.next_version != ''
+        if: matrix.os == 'windows-latest'
         uses: christopherhx/gitea-upload-artifact@v7
         with:
           name: msi-windows
