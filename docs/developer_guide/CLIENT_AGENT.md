@@ -6,6 +6,7 @@ The `client-rs` agent is a standalone binary designed to run on target machines.
 
 * **`ws_client_daemon`**: Main daemon — passive gRPC server waiting for orders from the `job_worker`.
 * **`ws_client_console`**: Interactive local administration console.
+* **`ws_client_updater`**: Updater of a Windows Host — short-lived program, separate from the agent.
 
 ## Agent Architecture
 
@@ -50,8 +51,35 @@ The agent operates in "passive gRPC server" mode. It listens on a configurable T
     * `direct.rs`: Direct connection via IP address/hostname.
     * `mdns.rs`: Automatic discovery via **mDNS** (feature `mdns`, enabled by default).
 
-6. **Automatic Updates (`src/updater.rs`)**
-    * Automatic agent update mechanism via the project's GitHub releases.
+6. **Activity (`src/activity.rs`)**
+    * While requests are running, and ten minutes after the last one (or until `close_backup`), the agent holds a shared lock on `<config_dir>/agent.busy`, so that no update interrupts a backup or a restore.
+
+## Windows Updates
+
+The agent contains no update code ([ADR 0001](../adr/0001-windows-updates-through-msi-and-separate-updater.md)). A scheduled task runs `ws_client_updater` (`src/updater_main.rs`), which lives in `src/update/`:
+
+* `release.rs` — choice of the release (stable or pre-release channel) and SHA256 verification.
+* `runner.rs` — one run of the updater, over the `UpdateHost` trait (`windows.rs` implements it).
+* `state.rs` — `updates/state.json`: daily check, postponement, failed versions (abandoned after three attempts).
+* `version.rs` — MSI version of a Woodstock version (`ws_client_updater msi-version`, used by the CI).
+* `commands.rs` — `msiexec` arguments and scheduled task definition.
+* `config_import.rs` — import of the configuration placed next to the MSI.
+
+The MSI (`wix/main.wxs`) calls the updater for `register-task`, `unregister-task` and `import-config`. Its `AUTOUPDATE` property (`1` by default, remembered in `HKLM\SOFTWARE\Woodstock Backup`) decides whether the scheduled task exists: the agent configuration has no update option. It is built with WiX 7 ([ADR 0002](../adr/0002-windows-installer-built-with-wix-7.md)), pinned in `.config/dotnet-tools.json`, and needs a .NET SDK. From `client-rs/`, after a release build for `x86_64-pc-windows-msvc`, in PowerShell:
+
+```powershell
+dotnet tool restore
+$wix = (Get-Content ../.config/dotnet-tools.json -Raw | ConvertFrom-Json).tools.wix.version
+dotnet wix extension add -acceptEula wix7 "WixToolset.Util.wixext/$wix" "WixToolset.Firewall.wixext/$wix" "WixToolset.UI.wixext/$wix"
+$release = "../target/x86_64-pc-windows-msvc/release"
+$msiVersion = & "$release/ws_client_updater.exe" msi-version 2.1.0
+dotnet wix build -acceptEula wix7 wix/main.wxs -arch x64 -d "Version=$msiVersion" -d "CargoTargetBinDir=$release" -ext WixToolset.Util.wixext -ext WixToolset.Firewall.wixext -ext WixToolset.UI.wixext -pdbtype none -o ../target/wix/woodstock-agent-x86_64-pc-windows-msvc.msi
+dotnet wix msi validate -acceptEula wix7 ../target/wix/woodstock-agent-x86_64-pc-windows-msvc.msi
+```
+
+`-acceptEula wix7` accepts the Open Source Maintenance Fee EULA of the WiX binaries: read it first (ADR 0002). Replace `2.1.0` with the version being built.
+
+The names of the published files are a contract between `.gitea/workflows/on-release.yml`, `src/update/release.rs` and `server-rs/src/api/handlers/hosts.rs`.
 
 ## Secure Data Flow
 
@@ -67,6 +95,6 @@ When a file stream is requested by the server:
 ## Installation & Deployment
 
 The agent is statically compiled (for Linux, using `musl`) with no external dependencies.
-On Windows, it installs as a Windows Service (`src/winserv.rs`). On Linux, as a Systemd unit.
+On Windows, the MSI installs it as a Windows Service (`src/service_host.rs` hosts it, `src/winserv.rs` manages it), with its data in `%ProgramData%\Woodstock` (`src/update/windows.rs`). The service reports `Running` only once the agent can serve, so that a failed start rolls an update back. On Linux, as a Systemd unit.
 
 **Default Cargo features**: `mdns` (network discovery), `acl` (POSIX ACLs), `xattr` (extended attributes).

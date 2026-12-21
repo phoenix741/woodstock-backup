@@ -63,7 +63,6 @@ serde_yaml_ng = { workspace = true }
 sha2 = { workspace = true }
 sha3 = { workspace = true }
 blake3 = { workspace = true, features = ["rayon", "mmap"] }
-tempfile = { workspace = true }
 tokio = { workspace = true }
 tokio-stream = { workspace = true }
 tokio-util = { workspace = true, features = ["io", "io-util"] }
@@ -73,7 +72,6 @@ tonic = { workspace = true }
 tonic-prost = "^0.14"
 uuid = { workspace = true }
 reflink-copy = "0.1.34"
-rayon = { version = "1.12" }
 libc = "0.2"
 sysinfo = { workspace = true }
 cron = "0.17.0"
@@ -90,6 +88,7 @@ posix-acl = { version = "^1.2", optional = true }
 xattr = { version = "^1.7", optional = true }
 
 [dev-dependencies]
+tempfile = { workspace = true }
 test-log = "^0.2"
 tokio-stream = { version = "^0.1", features = ["net"] }
 tower = { version = "^0.5" }

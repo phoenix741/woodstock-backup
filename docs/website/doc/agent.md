@@ -39,52 +39,124 @@ When you add a new host in the Woodstock Backup interface, the system automatica
 
 - `config.yaml`: The configuration file for the agent.
 - Certificates needed for authentication.
-- The agent executable for your operating system (for some platforms).
+- The Windows installer, or the agent executable, for your operating system (for some platforms).
 
 Pre-built binaries and installers for all platforms are also published on the
 [project's releases page](https://gogs.shadoware.org/ShadowareOrg/woodstock-backup/releases).
-Windows binaries and installers are digitally signed using a free code-signing
-certificate provided by the [SignPath Foundation](https://signpath.org/),
-so automatic updates can be verified as authentic.
 
 ## Windows Installation
 
-### Prerequisites
+The Windows installer (`woodstock-agent-x86_64-pc-windows-msvc.msi`) installs the
+agent as a service, opens the firewall and keeps the agent up to date.
 
-The [Visual C++ Redistributable 2015-2022 (x64)](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist)
-must be installed. `ws_client_daemon.exe` depends on `VCRUNTIME140.dll`, which
-it does not ship; without it, any invocation — including `install-service` —
-exits immediately with status `0xC0000135` and no error message.
+The package downloaded from the server contains:
 
-After downloading, you will have a zip file containing:
-
-- `config.yaml`: The configuration file for the agent.
-- `ws_client_daemon.exe`: The executable for Windows.
-- Certificates needed for authentication.
+- `woodstock-agent-x86_64-pc-windows-msvc.msi`: the installer.
+- `config.yaml`: the configuration file for this host.
+- The certificates needed for authentication.
 
 ### Installation Steps
 
-1. Extract the zip file contents to a folder of your choice. For example: `C:\ProgramData\woodstock`.
-2. Open a Command Prompt with administrative privileges.
-3. Navigate to the folder where you extracted the files:
+1. Extract **the whole package** to a folder. The installer imports the
+   configuration and certificates placed next to it.
+2. Double-click the `.msi` file, or run it silently from an administrator
+   terminal:
+
+   ```powershell
+   msiexec /i C:\Downloads\myhost_client\woodstock-agent-x86_64-pc-windows-msvc.msi /quiet
+   ```
+
+3. Delete the extracted folder: it holds the private keys of this host.
+
+The installer is not code signed, so Windows may show a warning. Smart App
+Control, where it is turned on, may block the agent.
+
+The installation is rolled back if the agent cannot start, typically because
+the `.msi` was run without `config.yaml` and the certificates next to it.
+
+| What | Where |
+|------|-------|
+| Programs | `C:\Program Files\Woodstock Backup` |
+| Configuration, keys, logs | `C:\ProgramData\Woodstock` (administrators and SYSTEM only) |
+
+An existing configuration is never overwritten. To change it, edit
+`C:\ProgramData\Woodstock\config.yaml` as administrator, then restart the
+"Woodstock Client Daemon" service.
+
+### Upgrading from a zip installation (breaking change)
+
+Earlier agents do **not** move to the installer by themselves: they stop finding
+updates, and keep running the version they have. Install the first `.msi` by
+hand, once per computer:
+
+1. From an administrator terminal in the old folder, remove the old firewall
+   rules: `.\ws_client_daemon.exe remove-fw-rule`.
+2. Copy `config.yaml` and the `.pem` and `.key` files of the old folder next to
+   the `.msi`.
+3. Run the `.msi`. It replaces the old service.
+4. Check that the host is backed up, then delete the old folder.
+
+> **Warning**: if the old folder is `C:\ProgramData\woodstock` (Windows ignores
+> case), it **is** the new data folder. Keep it, with its `config.yaml`,
+> certificates and logs, and delete only `ws_client_daemon.exe`. Skip step 2.
+
+The `auto_update` option of `config.yaml` no longer exists and is ignored. If you
+had turned updates off, do it in the installer (see
+[Automatic Updates](#automatic-updates)).
+
+If `config.yaml` sets `log_directory`, check that it does not point to the old
+folder.
+
+On Linux and FreeBSD, the agent no longer updates itself either (breaking
+change): use the `apt` or `pkg` packages, or replace the executable yourself.
+
+### Automatic Updates
+
+A scheduled task runs `ws_client_updater` once a day, and as soon as possible if
+the computer was off. It is a program of its own: the agent only backs up and
+restores.
+
+- A stable version only moves to stable versions. A pre-release (alpha, beta)
+  follows pre-releases until the next stable version.
+- The SHA256 published with the release is checked before installing.
+- The installation waits while a backup or a restore is running.
+- If an installation fails, Windows restores the previous version. A version
+  that failed three times is skipped.
+- Logs are written to `C:\ProgramData\Woodstock\logs\updater.log.<date>`.
+
+To turn automatic updates off, untick **Install updates automatically** in the
+installer, or add `AUTOUPDATE=0` to a silent installation:
 
 ```powershell
-cd C:\ProgramData\woodstock
+msiexec /i C:\Downloads\myhost_client\woodstock-agent-x86_64-pc-windows-msvc.msi /quiet AUTOUPDATE=0
 ```
 
-1. Configure Windows Firewall to allow agent communications:
+Later upgrades keep this choice. To change it without changing version, run the
+`.msi` of the installed version with `REINSTALL=ALL` and `AUTOUPDATE=0` or
+`AUTOUPDATE=1`:
 
 ```powershell
-.\ws_client_daemon.exe --config-dir C:\ProgramData\woodstock install-fw-rule
+msiexec /i C:\Downloads\woodstock-agent-x86_64-pc-windows-msvc.msi /quiet REINSTALL=ALL AUTOUPDATE=1
 ```
 
-1. Install the agent as a Windows service:
+### Uninstallation
+
+Uninstall "Woodstock Client Daemon" from the Windows settings. The service, the
+scheduled task and the firewall rule are removed; the configuration is kept.
+
+To delete the configuration, keys and logs too, either run the `.msi` again,
+choose **Remove** and tick the box, or run:
 
 ```powershell
-.\ws_client_daemon.exe --config-dir C:\ProgramData\woodstock install-service
+msiexec /x C:\Downloads\woodstock-agent-x86_64-pc-windows-msvc.msi REMOVEDATA=1
 ```
 
-The agent is now installed and running as a Windows service. It will automatically start with your computer and listen for instructions from the server.
+### Without the installer
+
+`woodstock-portable-x86_64-pc-windows-msvc.zip`, on the releases page, holds the
+executables alone. Such an installation is **not updated automatically**. Run
+`install-fw-rule` then `install-service`, with `--config-dir`, from an
+administrator terminal.
 
 ## Linux Installation (Generic)
 
@@ -182,8 +254,6 @@ The main configuration is done in the `config.yaml` file. Here are all the avail
 | `disable_restauration` | Set to true to disable restore capabilities for security reasons | false |
 | `xattr` | Set to true to enable backup of extended attributes on Linux and FreeBSD | false |
 | `acl` | Set to true to enable backup of POSIX ACLs on Linux | false |
-| `auto_update` | Enable automatic updates | true on Windows, false on other platforms |
-| `update_delay` | Time in seconds between update checks | 86400 (24 hours) |
 | `log_directory` | Directory where logs will be stored | Same as the configuration directory |
 | `snapshot` | Snapshot preference flag in the client configuration schema | true |
 
@@ -214,7 +284,6 @@ Subcommands (availability depends on platform):
 
 | Subcommand | Platform | Description |
 |--------------|-----------|-------------|
-| `self-update` | All | Updates the agent to the latest available version |
 | `install-service` | Windows | Installs the agent as a Windows service |
 | `remove-service` | Windows | Removes the Windows service |
 | `restart-service` | Windows | Restarts the Windows service |
@@ -256,12 +325,9 @@ If backups on Windows or Linux do not use a snapshot:
 
 ### `ws_client_daemon.exe` Fails to Start with No Error Message (Windows)
 
-If any invocation of `ws_client_daemon.exe` — including `install-service` — exits
-immediately with status `0xC0000135` and no message, the process could not
-resolve `VCRUNTIME140.dll`. See the
-[Prerequisites](#prerequisites) of the Windows Installation section: the
-Visual C++ Redistributable 2015-2022 (x64) is required and is not bundled
-with the agent.
+If `ws_client_daemon.exe` exits immediately with status `0xC0000135` and no
+message, the process could not load `VCRUNTIME140.dll`. Install the
+[Visual C++ Redistributable 2015-2022 (x64)](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist).
 
 ### `config.yaml` Rejected with "missing field `password`" (Windows)
 

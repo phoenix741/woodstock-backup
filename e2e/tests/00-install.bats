@@ -226,39 +226,7 @@ load test_helper
     assert_output "root wheel 600"
 }
 
-# ─── Windows client ──────────────────────────────────────────────────────────
-# There is no Windows package: the CI ships a bare ws_client_daemon.exe and the
-# agent registers itself through its own `install-service` subcommand. So the
-# assertions are about what provisioning put in place, not about a package
-# database.
-
-@test "the agent is deployed under Program Files (windows)" {
-    skip_unless_client windows
-    run ssh_run windows "if (-not (Test-Path 'C:\\Program Files\\Woodstock\\ws_client_daemon.exe')) { exit 1 }"
-    assert_success
-}
-
-@test "the administration console is deployed (windows)" {
-    skip_unless_client windows
-    run ssh_run windows "if (-not (Test-Path 'C:\\Program Files\\Woodstock\\ws_client_console.exe')) { exit 1 }"
-    assert_success
-}
-
-@test "config.yaml exists before enrollment (windows)" {
-    skip_unless_client windows
-    run ssh_run windows "if (-not (Test-Path 'C:\\ProgramData\\woodstock\\config.yaml')) { exit 1 }"
-    assert_success
-}
-
-# install-service bakes --config-dir into the registered command line
-# (client-rs/src/winserv.rs). Without it the service would run as LocalSystem
-# and resolve %APPDATA%\woodstock under systemprofile, where nothing the
-# harness wrote is visible.
-@test "the service points to the correct configuration directory (windows)" {
-    skip_unless_client windows
-    run ssh_run windows "(Get-CimInstance Win32_Service -Filter \"Name='woodstock_client_daemon'\").PathName"
-    assert_output --partial "ProgramData"
-}
+# The Windows agent is installed with its enrollment bundle: see 35-windows-msi.
 
 # ─── FreeBSD server ──────────────────────────────────────────────────────────
 

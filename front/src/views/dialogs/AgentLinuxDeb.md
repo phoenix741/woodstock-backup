@@ -42,8 +42,6 @@ The main configuration is done in the `config.yml` file located in `/etc/woodsto
 - `disable_restauration`: Set to true to disable restore capabilities for security reasons (default: false)
 - `xattr`: Set to true to enable backup of extended attributes (default: false)
 - `acl`: Set to true to enable backup of ACLs (default: false)
-- `auto_update`: Enable automatic updates (default: false on Linux)
-- `update_delay`: Time in seconds between update checks (default: 86400 - 24 hours)
 - `log_directory`: Directory where logs will be stored
 
 You can also start the service with the `--config-dir` parameter to specify an alternative configuration directory, or set the `CLIENT_PATH` environment variable.

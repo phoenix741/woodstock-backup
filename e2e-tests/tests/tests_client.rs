@@ -39,9 +39,7 @@ async fn server_and_client_stub() -> (
         disable_restauration: false,
         backup_timeout: 3600,
         max_backup_seconds: 3600,
-        auto_update: false,
         log_directory: Some(PathBuf::from("./data")),
-        update_delay: 1000,
         allowed_paths: vec![PathBuf::from("./data/server")],
         snapshot: false,
     };

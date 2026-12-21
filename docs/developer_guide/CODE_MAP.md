@@ -82,10 +82,11 @@ Contains the application-level server implementation.
 
 ## 3. client-rs (Binary Crate)
 
-The lightweight agent deployed on target machines. Produces two binaries:
+The lightweight agent deployed on target machines. Produces three binaries:
 
 * **`ws_client_daemon`** : Passive gRPC server waiting for orders from the `job_worker`.
 * **`ws_client_console`** : Interactive local administration console.
+* **`ws_client_updater`** : Updater of a Windows Host, run by a scheduled task and by the MSI.
 
 Internal modules:
 
@@ -102,7 +103,9 @@ Internal modules:
   * `accessor.rs` : `FileSystemAccessor` — unified access with path redirections for snapshots.
 * `src/authentification.rs` : JWT authentication and session management (configurable timeout).
 * `src/resolve/` : Server discovery — Direct or **mDNS** (feature gated).
-* `src/updater.rs` : Automatic agent update mechanism.
+* `src/activity.rs` : Tells the updater when a backup or a restore is running.
+* `src/update/` : The updater (release choice, verification, installation, configuration import).
+* `wix/main.wxs` : Windows installer.
 
 ## 4. cli-rs (Binary Crate)
 

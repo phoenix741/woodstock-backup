@@ -6,9 +6,9 @@ Nothing changes in the storage format of the pool: existing backups stay readabl
 
 ## Before the release reaches your agents
 
-**Windows agents update themselves by default.** An agent can move to 2.1.0 before you touch the
-server, and 2.1.0 does not start with an empty `secret` (`secret: ""` in `config.yaml`). Check this
-setting first, or set `auto_update: false` until you have.
+**Agents no longer update themselves from 2.0.0 to 2.1.0.** They keep running 2.0.0 until you upgrade
+them by hand, see [Agents](#agents). 2.1.0 does not start with an empty `secret` (`secret: ""` in
+`config.yaml`): check this setting first.
 
 ## Every installation
 
@@ -83,6 +83,18 @@ online, or sleeps until the next deadline. See [Scheduler](docs/website/doc/sche
 the protocol definition, not on a mixed installation). Upgrade them to get, among other things,
 correct snapshot handling when a backup is cancelled.
 
+### Windows
+
+The agent is now installed by an `.msi`, which also installs a separate program for automatic
+updates. Install the first one by hand, once per computer: follow
+[Upgrading from a zip installation](docs/website/doc/agent.md#upgrading-from-a-zip-installation-breaking-change).
+
+### Automatic updates
+
+- On Windows, choose them in the installer (`AUTOUPDATE=0` to refuse them).
+- On Linux and FreeBSD, the agent no longer updates itself: use the `apt` or `pkg` packages.
+- `auto_update` and `update_delay` in `config.yaml` are now ignored. You can remove them.
+
 ### Debian / Ubuntu packages
 
 - The packages are renamed: `woodstock-client-rs` becomes `woodstock-client`, and
@@ -134,7 +146,7 @@ Nothing to do to keep the previous behaviour.
 | redis 0.32 → 1.x | None for users. The new 500 ms response timeout is disabled. |
 | jsonwebtoken 12, rsa 0.10, sha3 0.12 | Empty agent `secret` refused. Existing keys and certificates stay valid. `sha3` no longer has its `asm` feature: pools using SHA3-256 may hash more slowly (not measured). |
 | axum-server 0.9, utoipa 6, utoipa-swagger-ui 10, zip 9, async_zip | None expected. |
-| self_update (fork) → 1.4 | Agents only install the archive built for their exact target. |
+| self_update | Removed: agents no longer update themselves (see above). |
 | cron 0.17 | None: cron expressions keep the same meaning. |
 | sysinfo, fuser, mdns-sd, if-addrs, dns-lookup, nix, dirs, lru | Disk statistics and server uptime now report an error when the system cannot provide them. Building needs Rust 1.95. |
 | windows, windows-sys 0.101, tracing-etw 0.3 | None expected. Compiled for Windows, not run on it. |

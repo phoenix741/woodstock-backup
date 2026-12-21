@@ -1,0 +1,345 @@
+<?xml version='1.0' encoding='utf-8'?>
+<!--
+  Installer of the Woodstock Windows Agent (see docs/adr/0001).
+
+  Built with the WiX version pinned in .config/dotnet-tools.json, from
+  client-rs/ (the icon path is relative to it):
+
+    wix build wix/main.wxs -arch x64 -d Version=<MSI version>
+      -d CargoTargetBinDir=<folder of the release exes>
+      -ext WixToolset.Util.wixext -ext WixToolset.Firewall.wixext
+      -ext WixToolset.UI.wixext
+
+  Programs go to Program Files. Configuration, keys and logs go to
+  %ProgramData%\Woodstock, restricted to administrators and SYSTEM.
+  The service only starts with a configuration: the MSI imports the one
+  placed next to it, and rolls back if the Agent cannot start.
+-->
+
+<!-- Also declared in client-rs/src/winserv.rs. -->
+<?define ServiceName = "woodstock_client_daemon" ?>
+
+<Wix xmlns='http://wixtoolset.org/schemas/v4/wxs'
+     xmlns:util='http://wixtoolset.org/schemas/v4/wxs/util'
+     xmlns:fire='http://wixtoolset.org/schemas/v4/wxs/firewall'
+     xmlns:ui='http://wixtoolset.org/schemas/v4/wxs/ui'>
+
+    <Package
+        Name='Woodstock Client Daemon'
+        UpgradeCode='7036CE72-FE0C-42B9-A4A4-15044C1CB5B4'
+        Manufacturer='Ulrich Vandenhekke'
+        Language='1033'
+        Codepage='1252'
+        Version='$(var.Version)'
+        InstallerVersion='500'
+        Scope='perMachine'>
+
+        <SummaryInformation
+            Keywords='Installer'
+            Description='Woodstock client daemon'
+            Manufacturer='Ulrich Vandenhekke'
+            Codepage='1252'/>
+
+        <!-- Old version removed inside the transaction: a failure restores it. -->
+        <MajorUpgrade
+            Schedule='afterInstallInitialize'
+            IgnoreLanguage='yes'
+            DowngradeErrorMessage='A newer version of [ProductName] is already installed. Setup will now exit.'/>
+
+        <Media Id='1' Cabinet='media1.cab' EmbedCab='yes' DiskPrompt='CD-ROM #1'/>
+        <Property Id='DiskPrompt' Value='Woodstock Client Daemon Installation'/>
+
+        <!-- An upgrade reuses the folder chosen at the first installation. -->
+        <Property Id='INSTALLFOLDER'>
+            <RegistrySearch Id='PreviousInstallFolder'
+                            Root='HKLM'
+                            Key='SOFTWARE\Woodstock Backup'
+                            Name='InstallFolder'
+                            Type='raw'
+                            Bitness='always64'/>
+        </Property>
+
+        <!--
+          Replaces every file, whatever its version: all the pre-releases of a
+          version carry the same file version, and an upgrade costed against the
+          old files would skip them before removing the old version.
+        -->
+        <Property Id='REINSTALLMODE' Value='amus'/>
+
+        <!-- Set to 1 to delete the configuration when uninstalling. -->
+        <Property Id='REMOVEDATA' Secure='yes'/>
+
+        <!--
+          AUTOUPDATE=0 installs without the scheduled task of the updater. The
+          choice is kept in the registry for the next upgrades. It is read into
+          a property of its own: a search would overwrite the command line.
+          Sequence='first': once the dialogs have run, an unticked box (empty
+          property) must not be taken for a missing choice.
+        -->
+        <Property Id='AUTOUPDATE' Secure='yes'/>
+        <Property Id='PREVIOUSAUTOUPDATE' Secure='yes'>
+            <RegistrySearch Id='PreviousAutoUpdate'
+                            Root='HKLM'
+                            Key='SOFTWARE\Woodstock Backup'
+                            Name='AutoUpdate'
+                            Type='raw'
+                            Bitness='always64'/>
+        </Property>
+        <SetProperty Action='DefaultAutoUpdate' Id='AUTOUPDATE' Value='1'
+                     After='AppSearch' Sequence='first'
+                     Condition='NOT AUTOUPDATE AND NOT (PREVIOUSAUTOUPDATE=&quot;0&quot;)'/>
+        <!-- A check box is ticked by any value, even 0. -->
+        <SetProperty Action='ClearAutoUpdate' Id='AUTOUPDATE' Value='{}'
+                     After='DefaultAutoUpdate' Sequence='first'
+                     Condition='AUTOUPDATE=&quot;0&quot;'/>
+        <SetProperty Action='StoreNoAutoUpdate' Id='AUTOUPDATE' Value='0'
+                     After='CostFinalize' Sequence='execute'
+                     Condition='NOT AUTOUPDATE'/>
+
+        <StandardDirectory Id='ProgramFiles6432Folder'>
+            <Directory Id='INSTALLFOLDER' Name='Woodstock Backup'>
+                <Component Id='ClientDaemonExe' Guid='*' Bitness='always64'>
+                    <File
+                        Id='ClientDaemonExeFile'
+                        Name='ws_client_daemon.exe'
+                        DiskId='1'
+                        Source='$(var.CargoTargetBinDir)\ws_client_daemon.exe'
+                        KeyPath='yes'>
+                        <fire:FirewallException
+                            Id='ClientDaemonFirewall'
+                            Name='Woodstock Client Daemon'
+                            Scope='any'
+                            IgnoreFailure='yes'/>
+                    </File>
+
+                    <!--
+                      [DATAFOLDER] ends with a backslash: the second one
+                      keeps the closing quote from being escaped.
+                    -->
+                    <ServiceInstall
+                        Id='WoodstockClientDaemonService'
+                        Name='$(var.ServiceName)'
+                        DisplayName='Woodstock Client Daemon'
+                        Description='Woodstock Backup Software Daemon'
+                        Type='ownProcess'
+                        Start='auto'
+                        ErrorControl='normal'
+                        Account='LocalSystem'
+                        Vital='yes'
+                        Arguments='--config-dir &quot;[DATAFOLDER]\&quot; run-service'>
+                        <util:ServiceConfig
+                            FirstFailureActionType='restart'
+                            SecondFailureActionType='restart'
+                            ThirdFailureActionType='restart'
+                            RestartServiceDelayInSeconds='60'
+                            ResetPeriodInDays='1'/>
+                    </ServiceInstall>
+
+                    <!-- Remove='both' also replaces a service installed by hand. -->
+                    <ServiceControl
+                        Id='WoodstockClientDaemonServiceControl'
+                        Name='$(var.ServiceName)'
+                        Start='install'
+                        Stop='both'
+                        Remove='both'
+                        Wait='yes'/>
+                </Component>
+
+                <Component Id='ClientUpdaterExe' Guid='*' Bitness='always64'>
+                    <File
+                        Id='ClientUpdaterExeFile'
+                        Name='ws_client_updater.exe'
+                        DiskId='1'
+                        Source='$(var.CargoTargetBinDir)\ws_client_updater.exe'
+                        KeyPath='yes'/>
+                    <RegistryValue
+                        Root='HKLM'
+                        Key='SOFTWARE\Woodstock Backup'
+                        Name='InstallFolder'
+                        Type='string'
+                        Value='[INSTALLFOLDER]'/>
+                    <RegistryValue
+                        Root='HKLM'
+                        Key='SOFTWARE\Woodstock Backup'
+                        Name='AutoUpdate'
+                        Type='string'
+                        Value='[AUTOUPDATE]'/>
+                </Component>
+
+                <Component Id='ClientConsoleExe' Guid='*' Bitness='always64'>
+                    <File
+                        Id='ClientConsoleExeFile'
+                        Name='ws_client_console.exe'
+                        DiskId='1'
+                        Source='$(var.CargoTargetBinDir)\ws_client_console.exe'
+                        KeyPath='yes'/>
+                </Component>
+            </Directory>
+        </StandardDirectory>
+
+        <StandardDirectory Id='CommonAppDataFolder'>
+            <Directory Id='DATAFOLDER' Name='Woodstock'>
+                <!-- Permanent: only `remove-data` deletes this folder. -->
+                <Component Id='DataFolder'
+                           Guid='5B0C7D2A-3E1F-4A8B-9C61-2F4A7E8D9B10'
+                           Permanent='yes'
+                           Bitness='always64'
+                           KeyPath='yes'>
+                    <CreateFolder>
+                        <PermissionEx Sddl='O:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)'/>
+                    </CreateFolder>
+                </Component>
+            </Directory>
+        </StandardDirectory>
+
+        <!-- The updater does the Windows specific work of the installation. -->
+        <CustomAction
+            Id='ImportConfig'
+            FileRef='ClientUpdaterExeFile'
+            ExeCommand='import-config --msi "[OriginalDatabase]"'
+            Execute='deferred'
+            Impersonate='no'
+            Return='check'/>
+        <CustomAction
+            Id='RegisterTask'
+            FileRef='ClientUpdaterExeFile'
+            ExeCommand='register-task'
+            Execute='deferred'
+            Impersonate='no'
+            Return='check'/>
+        <CustomAction
+            Id='RollbackRegisterTask'
+            FileRef='ClientUpdaterExeFile'
+            ExeCommand='unregister-task'
+            Execute='rollback'
+            Impersonate='no'
+            Return='ignore'/>
+        <CustomAction
+            Id='UnregisterTask'
+            FileRef='ClientUpdaterExeFile'
+            ExeCommand='unregister-task'
+            Execute='deferred'
+            Impersonate='no'
+            Return='ignore'/>
+        <CustomAction
+            Id='RollbackUnregisterTask'
+            FileRef='ClientUpdaterExeFile'
+            ExeCommand='register-task'
+            Execute='rollback'
+            Impersonate='no'
+            Return='ignore'/>
+        <!-- Commit: a failed installation keeps the task of the old version. -->
+        <CustomAction
+            Id='DisableTask'
+            FileRef='ClientUpdaterExeFile'
+            ExeCommand='unregister-task'
+            Execute='commit'
+            Impersonate='no'
+            Return='ignore'/>
+        <!--
+          Commit: runs only once the uninstallation has succeeded, when the
+          programs are gone, so a failed one keeps the configuration.
+        -->
+        <CustomAction
+            Id='RemoveData'
+            Directory='TARGETDIR'
+            ExeCommand='&quot;[SystemFolder]cmd.exe&quot; /c rmdir /s /q &quot;[CommonAppDataFolder]Woodstock&quot;'
+            Execute='commit'
+            Impersonate='no'
+            Return='ignore'/>
+
+        <InstallExecuteSequence>
+            <Custom Action='ImportConfig' After='InstallFiles'
+                    Condition='NOT Installed AND NOT WIX_UPGRADE_DETECTED'/>
+            <!-- Only where there was no task before. -->
+            <Custom Action='RollbackRegisterTask' After='ImportConfig'
+                    Condition='NOT REMOVE=&quot;ALL&quot; AND AUTOUPDATE=&quot;1&quot; AND (PREVIOUSAUTOUPDATE=&quot;0&quot; OR (NOT Installed AND NOT WIX_UPGRADE_DETECTED))'/>
+            <Custom Action='RegisterTask' After='RollbackRegisterTask'
+                    Condition='NOT REMOVE=&quot;ALL&quot; AND AUTOUPDATE=&quot;1&quot;'/>
+            <Custom Action='DisableTask' After='RegisterTask'
+                    Condition='NOT REMOVE=&quot;ALL&quot; AND NOT (AUTOUPDATE=&quot;1&quot;)'/>
+            <!-- An upgrade removes the old version: nothing is deleted then. -->
+            <Custom Action='RollbackUnregisterTask' Before='UnregisterTask'
+                    Condition='REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE AND AUTOUPDATE=&quot;1&quot;'/>
+            <Custom Action='UnregisterTask' Before='RemoveData'
+                    Condition='REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE'/>
+            <Custom Action='RemoveData' Before='RemoveFiles'
+                    Condition='REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE AND REMOVEDATA=&quot;1&quot;'/>
+        </InstallExecuteSequence>
+
+        <Feature
+            Id='Binaries'
+            Title='Woodstock Client Daemon'
+            Description='Installs the Woodstock client daemon and registers it as a Windows service.'
+            Level='1'
+            ConfigurableDirectory='INSTALLFOLDER'
+            AllowAdvertise='no'
+            Display='expand'
+            AllowAbsent='no'>
+
+            <ComponentRef Id='ClientDaemonExe'/>
+            <ComponentRef Id='ClientUpdaterExe'/>
+            <ComponentRef Id='ClientConsoleExe'/>
+            <ComponentRef Id='DataFolder'/>
+        </Feature>
+
+        <SetProperty Id='ARPINSTALLLOCATION' Value='[INSTALLFOLDER]' After='CostFinalize'/>
+
+        <Icon Id='ProductICO' SourceFile='../winres/woodstock.ico'/>
+        <Property Id='ARPPRODUCTICON' Value='ProductICO' />
+
+        <Property Id='ARPHELPLINK' Value='https://woodstock.shadoware.org/'/>
+
+        <ui:WixUI Id='WixUI_InstallDir' InstallDirectory='INSTALLFOLDER'/>
+        <UI>
+            <!-- No license agreement: skip its dialog. -->
+            <Publish Dialog='WelcomeDlg' Control='Next' Event='NewDialog' Value='InstallDirDlg' Order='2' Condition='NOT Installed'/>
+            <Publish Dialog='InstallDirDlg' Control='Back' Event='NewDialog' Value='WelcomeDlg' Order='2'/>
+
+            <!-- Between the folder and the confirmation. -->
+            <Publish Dialog='InstallDirDlg' Control='Next' Event='NewDialog' Value='AutoUpdateDlg' Order='10'/>
+            <Publish Dialog='VerifyReadyDlg' Control='Back' Event='NewDialog' Value='AutoUpdateDlg' Order='10' Condition='NOT Installed'/>
+            <Dialog Id='AutoUpdateDlg' Width='370' Height='270' Title='[ProductName] Setup'>
+                <Control Id='Title' Type='Text' X='15' Y='15' Width='340' Height='20' Transparent='yes' NoPrefix='yes'
+                         Text='{\WixUI_Font_Title}Automatic updates'/>
+                <Control Id='Explanation' Type='Text' X='20' Y='60' Width='330' Height='40'
+                         Text='A scheduled task looks for a new version once a day and installs it when no backup is running.'/>
+                <Control Id='AutoUpdateCheckBox' Type='CheckBox' X='20' Y='110' Width='330' Height='18'
+                         Property='AUTOUPDATE' CheckBoxValue='1'
+                         Text='Install updates automatically'/>
+                <Control Id='Back' Type='PushButton' X='180' Y='243' Width='56' Height='17' Text='&amp;Back'>
+                    <Publish Event='NewDialog' Value='InstallDirDlg'/>
+                </Control>
+                <Control Id='Next' Type='PushButton' X='236' Y='243' Width='56' Height='17' Default='yes' Text='&amp;Next'>
+                    <Publish Event='NewDialog' Value='VerifyReadyDlg'/>
+                </Control>
+                <Control Id='Cancel' Type='PushButton' X='304' Y='243' Width='56' Height='17' Cancel='yes' Text='Cancel'>
+                    <Publish Event='SpawnDialog' Value='CancelDlg'/>
+                </Control>
+            </Dialog>
+
+            <!-- Running the MSI again to remove offers to delete the data. -->
+            <Publish Dialog='MaintenanceTypeDlg' Control='RemoveButton' Event='NewDialog' Value='RemoveDataDlg' Order='5'/>
+            <Dialog Id='RemoveDataDlg' Width='370' Height='270' Title='[ProductName] Setup'>
+                <Control Id='Title' Type='Text' X='15' Y='15' Width='340' Height='20' Transparent='yes' NoPrefix='yes'
+                         Text='{\WixUI_Font_Title}Remove [ProductName]'/>
+                <Control Id='Explanation' Type='Text' X='20' Y='60' Width='330' Height='40'
+                         Text='The configuration, keys and logs are kept unless you ask to delete them.'/>
+                <Control Id='RemoveDataCheckBox' Type='CheckBox' X='20' Y='110' Width='330' Height='18'
+                         Property='REMOVEDATA' CheckBoxValue='1'
+                         Text='Also delete the configuration, keys and logs'/>
+                <Control Id='Back' Type='PushButton' X='180' Y='243' Width='56' Height='17' Text='&amp;Back'>
+                    <Publish Event='NewDialog' Value='MaintenanceTypeDlg'/>
+                </Control>
+                <Control Id='Next' Type='PushButton' X='236' Y='243' Width='56' Height='17' Default='yes' Text='&amp;Next'>
+                    <Publish Event='NewDialog' Value='VerifyReadyDlg'/>
+                </Control>
+                <Control Id='Cancel' Type='PushButton' X='304' Y='243' Width='56' Height='17' Cancel='yes' Text='Cancel'>
+                    <Publish Event='SpawnDialog' Value='CancelDlg'/>
+                </Control>
+            </Dialog>
+        </UI>
+
+    </Package>
+
+</Wix>

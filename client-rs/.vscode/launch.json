@@ -7,21 +7,6 @@
     {
       "type": "lldb",
       "request": "launch",
-      "name": "self-update",
-      "cargo": {
-        "args": [
-          "build",
-          "--bin",
-          "ws_client_daemon",
-        ]
-      },
-      "args": [
-        "self-update"
-      ]
-    },
-    {
-      "type": "lldb",
-      "request": "launch",
       "name": "start daemon",
       "cargo": {
         "args": [

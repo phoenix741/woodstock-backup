@@ -1,7 +1,6 @@
 //! Build script for the Woodstock Backup client
 //!
-//! This script handles platform-specific build configurations:
-//! - On Windows: Sets application icon and embeds version information
+//! On Windows, sets the application icon and embeds version information.
 
 // Import the windows_exe_info crate only on Windows targets
 #[cfg(target_os = "windows")]

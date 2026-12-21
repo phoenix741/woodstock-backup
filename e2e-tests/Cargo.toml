@@ -3,7 +3,7 @@ name = "e2e-tests"
 version = "2.1.0-alpha.20"
 edition = "2021"
 
-[dependencies]
+[dev-dependencies]
 woodstock-rs = { path = "../woodstock-rs" }
 
 eyre = { workspace = true }
@@ -16,6 +16,4 @@ tracing = { workspace = true }
 tower = { workspace = true, features = ["util"] }
 tonic = { workspace = true, features = ["tls-native-roots", "gzip"] }
 uuid = { workspace = true }
-
-[dev-dependencies]
 woodstock-client-rs = { path = "../client-rs" }

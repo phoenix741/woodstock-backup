@@ -11,6 +11,7 @@ use tonic::{metadata::MetadataMap, Response};
 use tracing::{debug, error, info, trace};
 use woodstock::ChunkInformation;
 
+use crate::activity::Activity;
 use crate::authentification::Service as AuthService;
 use crate::config::ClientConfig;
 use crate::execute_command::execute_command;
@@ -47,6 +48,8 @@ pub struct WoodstockClient {
     fs_accessor: Arc<RwLock<FileSystemAccessor>>,
     /// Whether snapshot creation is enabled.
     snapshot_enabled: bool,
+    /// Tells the Updater when a backup or a restore is running.
+    activity: Activity,
 }
 
 impl WoodstockClient {
@@ -89,6 +92,7 @@ impl WoodstockClient {
             },
             fs_accessor: Arc::new(RwLock::new(FileSystemAccessor::new())),
             snapshot_enabled: config.snapshot,
+            activity: Activity::new(certificate_path),
         })
     }
 
@@ -148,12 +152,21 @@ impl WoodstockClient {
         mut stream: tonic::Streaming<RestoreFileRequest>,
         tx: mpsc::Sender<Result<RestoreFileReply, tonic::Status>>,
     ) -> Result<(), tonic::Status> {
-        let mut current_file = None;
+        let mut current_file: Option<(PathBuf, tokio::io::BufWriter<File>)> = None;
         let mut error_occurred = false;
 
         while let Some(request) = stream.next().await {
-            let request =
-                request.map_err(|err| tonic::Status::invalid_argument(err.to_string()))?;
+            let request = request.map_err(|err| {
+                // The server is gone: the log is the only place left to tell.
+                match &current_file {
+                    Some((path, _)) => error!(
+                        "Restore interrupted, {} is incomplete: {err}",
+                        path.display()
+                    ),
+                    None => error!("Restore interrupted: {err}"),
+                }
+                tonic::Status::invalid_argument(err.to_string())
+            })?;
 
             debug!("Content of current_file: {:?}", current_file);
 
@@ -470,6 +483,7 @@ impl WoodstockClientService for WoodstockClient {
         debug!("Start execute command: {}", command);
 
         self.check_context(request.metadata()).await?;
+        let _activity = self.activity.begin();
 
         let output = execute_command(command);
 
@@ -516,7 +530,12 @@ impl WoodstockClientService for WoodstockClient {
         }
 
         let (tx, rx) = mpsc::channel::<Result<RestoreFileReply, tonic::Status>>(100_000);
-        tokio::spawn(Self::handle_restore_file(request.into_inner(), tx));
+        let activity = self.activity.begin();
+        let restore = Self::handle_restore_file(request.into_inner(), tx);
+        tokio::spawn(async move {
+            let _activity = activity;
+            restore.await
+        });
 
         Ok(Response::new(ReceiverStream::new(rx)))
     }
@@ -540,6 +559,7 @@ impl WoodstockClientService for WoodstockClient {
         debug!("Start refreshing cache");
 
         self.check_context(request.metadata()).await?;
+        let activity = self.activity.begin();
 
         let mut stream = request.into_inner();
 
@@ -621,6 +641,7 @@ impl WoodstockClientService for WoodstockClient {
 
         let (tx, rx) = mpsc::channel(100_000);
         tokio::spawn(async move {
+            let _activity = activity;
             // First: emit the snapshot info entry so the server can record the snapshot method
             let snapshot_entry = FileManifestJournalEntry {
                 entry_type: EntryType::SnapshotInfo as i32,
@@ -701,6 +722,7 @@ impl WoodstockClientService for WoodstockClient {
         debug!("Get chunk hash");
 
         self.check_context(request.metadata()).await?;
+        let _activity = self.activity.begin();
 
         let chunk = request.get_ref();
 
@@ -743,9 +765,15 @@ impl WoodstockClientService for WoodstockClient {
         let fs_accessor = self.fs_accessor.read().await;
         let chunk = request.get_ref().clone();
 
+        let activity = self.activity.begin();
         let replies = fs_accessor
             .read_chunk(chunk)
             .map_err(|f| tonic::Status::invalid_argument(f.to_string()));
+        // The guard lives as long as the stream does.
+        let replies = futures::StreamExt::map(replies, move |reply| {
+            let _ = &activity;
+            reply
+        });
 
         Ok(Response::new(Box::pin(replies) as Self::GetChunkStream))
     }
@@ -780,6 +808,9 @@ impl WoodstockClientService for WoodstockClient {
         };
         drop(fs);
         cleanup_result.map_err(|err| tonic::Status::internal(err.to_string()))?;
+        // The server is done with this backup: skip the idle delay that follows
+        // the last request. Without this call the Agent is still freed, later.
+        self.activity.finish();
 
         let session_id = self.check_context(request.metadata()).await?;
 

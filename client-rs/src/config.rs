@@ -14,9 +14,6 @@ use eyre::Result;
 
 use woodstock::config::DEFAULT_PORT;
 
-/// Number of seconds in a day, used for the default update check interval.
-const DAYLY_UPDATE: u64 = 24 * 3600;
-
 #[derive(Clone, Debug, Deserialize, Default)]
 /// Defines the resolution mode used to discover servers.
 pub enum ResolutionMode {
@@ -79,14 +76,6 @@ pub struct ClientConfig {
     #[serde(default)]
     pub acl: bool,
 
-    /// Update automatically client daemon
-    #[serde(default = "ClientConfig::default_automatic_update")]
-    pub auto_update: bool,
-
-    /// Delay between two update check
-    #[serde(default = "ClientConfig::default_update_delay")]
-    pub update_delay: u64,
-
     /// Log directory
     #[serde(default)]
     pub log_directory: Option<PathBuf>,
@@ -146,26 +135,6 @@ impl ClientConfig {
     }
 
     #[must_use]
-    /// Returns the default value for automatic updates.
-    ///
-    /// # Returns
-    ///
-    /// Returns `true` on Windows, `false` on other platforms.
-    pub fn default_automatic_update() -> bool {
-        cfg!(windows)
-    }
-
-    #[must_use]
-    /// Returns the default delay between update checks.
-    ///
-    /// # Returns
-    ///
-    /// The delay in seconds (defaults to one day).
-    pub fn default_update_delay() -> u64 {
-        DAYLY_UPDATE
-    }
-
-    #[must_use]
     /// Returns whether the client should create snapshots by default.
     ///
     /// # Returns
@@ -193,8 +162,6 @@ impl Default for ClientConfig {
             server: None,
             xattr: false,
             acl: false,
-            auto_update: ClientConfig::default_automatic_update(),
-            update_delay: ClientConfig::default_update_delay(),
             log_directory: None,
             snapshot: ClientConfig::default_snapshot(),
         }
@@ -321,5 +288,16 @@ mod tests {
 
         assert_eq!(config.password, "hunter2");
         assert_eq!(config.hostname, "no-bom-host");
+    }
+
+    #[test]
+    fn read_config_accepts_the_removed_auto_update_option() {
+        let mut file = tempfile::NamedTempFile::new().expect("failed to create temp file");
+        file.write_all(b"password: hunter2\nauto_update: false\n")
+            .expect("failed to write temp file");
+
+        let config = read_config(file.path()).expect("config of an older agent should parse");
+
+        assert_eq!(config.password, "hunter2");
     }
 }

@@ -38,6 +38,12 @@ if ! findmnt -n -o FSTYPE /home 2>/dev/null | grep -q btrfs; then
 fi
 findmnt -n -o SOURCE,TARGET,FSTYPE /home
 
+echo "=== no background apt ==="
+# apt-daily starts at a random moment after boot and holds the dpkg lock: an
+# install or a removal of the suite would then fail for no fault of the package.
+systemctl disable --now --quiet apt-daily.timer apt-daily-upgrade.timer
+systemctl stop apt-daily.service apt-daily-upgrade.service
+
 echo "=== install the agent ==="
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq

@@ -16,7 +16,6 @@ use std::time::Duration;
 use clap::{Parser, Subcommand};
 use eyre::{Result, WrapErr};
 use tokio::sync::oneshot;
-use tokio::task::spawn_blocking;
 use tonic::codec::CompressionEncoding;
 use tonic::transport::{Identity, Server, ServerTlsConfig};
 use tracing::{debug, error, info};
@@ -73,17 +72,18 @@ enum Commands {
     /// Remove the Windows Firewall rule for the client.
     #[cfg(windows)]
     RemoveFwRule,
-
-    /// Update the client to the latest version.
-    SelfUpdate,
 }
 
 /// Start the Woodstock client main loop.
+///
+/// `ready` is called once the configuration and certificates are loaded, when
+/// the Agent is about to serve.
 ///
 /// # Errors
 /// Returns an error if the client fails to start or encounters a runtime error.
 async fn start_client(
     config_dir: Option<String>,
+    ready: impl FnOnce() -> Result<()>,
     shutdown_signal: oneshot::Receiver<()>,
 ) -> Result<()> {
     let config_path = config_dir.map(PathBuf::from);
@@ -92,29 +92,7 @@ async fn start_client(
     debug!("Config path: {}", config_path.display());
     let config_yml = config_path.join("config.yaml");
     let config = read_config(config_yml).wrap_err("Failed to read client config file")?;
-
-    if config.auto_update {
-        let config_path_update = config_path.clone();
-        let config_path_clone = config_path.clone();
-
-        info!("Auto-update is enabled, checking for updates...");
-        let update_result = spawn_blocking(move || update(config_path_clone, true)).await;
-
-        match update_result {
-            Ok(Ok(())) => info!("Initial update check completed successfully"),
-            Ok(Err(err)) => error!("Failed to check for updates: {}", err),
-            Err(err) => error!("Update task panicked: {:?}", err),
-        }
-
-        // Start weekly update task
-        info!(
-            "Starting weekly update scheduler with delay: {} seconds",
-            config.update_delay
-        );
-        tokio::spawn(async move {
-            schedule_weekly_updates(config_path_update, config.update_delay).await;
-        });
-    }
+    info!("Woodstock client started for: {}", config.hostname);
 
     let root_ca = config_path.join("rootCA.pem");
     let private_key = config_path.join(format!("{}_server.key", config.hostname));
@@ -204,6 +182,10 @@ async fn start_client(
         }
     }
 
+    // A port already taken must fail before the Agent is reported running.
+    drop(std::net::TcpListener::bind(addr).wrap_err_with(|| format!("Cannot listen on {addr}"))?);
+    ready()?;
+
     server
         .serve_with_shutdown(addr, async {
             info!("Waiting for shutdown signal...");
@@ -234,12 +216,13 @@ async fn start_client(
     Ok(())
 }
 
-mod updater;
+#[cfg(windows)]
+mod service_host;
 #[cfg(windows)]
 pub mod winfirewall;
+
 #[cfg(windows)]
-pub mod winserv;
-use updater::{schedule_weekly_updates, update};
+use woodstock_client_rs::winserv;
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -261,14 +244,19 @@ async fn main() -> Result<()> {
     // thread, which flushes and stops when this guard drops at process exit.
     let _log_guard = setup_platform_logging(&config_path)?;
 
-    let config_yml = config_path.join("config.yaml");
-    let config = read_config(config_yml).wrap_err("Failed to read Woodstock config")?;
-    info!("Woodstock client started for: {}", config.hostname);
+    // Read only by the commands that need it: the service must reach the
+    // service manager even with a broken configuration, to report it.
+    #[cfg(windows)]
+    let bind = || -> Result<String> {
+        let config = read_config(config_path.join("config.yaml"))
+            .wrap_err("Failed to read Woodstock config")?;
+        Ok(config.bind)
+    };
 
     match args.subcommand {
         #[cfg(windows)]
         Some(Commands::InstallService) => {
-            winfirewall::add_firewall_rule(&config.bind)?;
+            winfirewall::add_firewall_rule(&bind()?)?;
             winserv::install_service(args.config_dir)?;
         }
 
@@ -285,12 +273,12 @@ async fn main() -> Result<()> {
 
         #[cfg(windows)]
         Some(Commands::RunService) => {
-            winserv::run()?;
+            service_host::run()?;
         }
 
         #[cfg(windows)]
         Some(Commands::InstallFwRule) => {
-            winfirewall::add_firewall_rule(&config.bind)?;
+            winfirewall::add_firewall_rule(&bind()?)?;
         }
 
         #[cfg(windows)]
@@ -298,15 +286,6 @@ async fn main() -> Result<()> {
             winfirewall::remove_firewall_rule()?;
         }
 
-        Some(Commands::SelfUpdate) => {
-            let _ = spawn_blocking(move || {
-                let result = update(config_path, false);
-                if let Err(err) = result {
-                    println!("Failed to update: {err}");
-                }
-            })
-            .await;
-        }
         None => {
             let (signal_tx, signal_rx) = oneshot::channel::<()>();
 
@@ -343,13 +322,15 @@ async fn main() -> Result<()> {
                 }
             });
 
-            start_client(args.config_dir, signal_rx).await?;
+            start_client(args.config_dir, || Ok(()), signal_rx).await?;
 
             // Force the server to stop
             std::process::exit(0);
         }
     }
 
+    // Elsewhere there is no subcommand, and the only arm left never returns.
+    #[cfg(windows)]
     Ok(())
 }
 
@@ -425,4 +406,30 @@ fn setup_platform_logging(
 
     info!("Woodstock Client Service started - logging initialized");
     Ok(Some(guard))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_host_without_certificates_fails_before_being_ready() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(directory.path().join("config.yaml"), "password: secret\n").unwrap();
+        let (_signal, shutdown) = oneshot::channel();
+        let mut ready = false;
+
+        let result = start_client(
+            Some(directory.path().display().to_string()),
+            || {
+                ready = true;
+                Ok(())
+            },
+            shutdown,
+        )
+        .await;
+
+        assert!(result.is_err());
+        assert!(!ready);
+    }
 }

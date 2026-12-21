@@ -1,19 +1,11 @@
 ﻿# Guest-side: turn a bare Windows VM into a Woodstock client.
 #
-# There is no Windows package: the CI produces a bare ws_client_daemon.exe, and
-# the agent registers itself as a service through its own `install-service`
-# subcommand (client-rs/src/winserv.rs). That subcommand is the closest thing to
-# a documented installation procedure — docs/website/doc/ has installation pages
-# for Debian and FreeBSD but none for Windows.
+# The agent itself is not installed here: its MSI rolls back when the service
+# cannot start, which needs the enrollment bundle. tests/30-certs.bats installs
+# it with the bundle next to it, as a user does.
 #
-# Two things about install-service that shape this script:
-#   * main() reads config.yaml BEFORE dispatching to the subcommand, so a
-#     config file has to exist first. tests/30-certs.sh later unzips the real
-#     enrollment bundle over it.
-#   * it bakes `--config-dir <dir> run-service` into the registered command line
-#     and runs as LocalSystem. Without --config-dir the service would resolve
-#     %APPDATA%\woodstock under systemprofile and never see anything written
-#     here.
+# No Visual C++ redistributable either: the agent links the C runtime
+# statically, and this VM is where that gets checked on a bare Windows.
 #
 # The lab NIC is configured here, every boot, by MAC — not baked into the
 # image (see the "=== lab NIC ===" section below for why the image can't do
@@ -28,8 +20,6 @@ $ErrorActionPreference = 'Stop'
 $hostName = $env:HOSTNAME_
 if (-not $hostName) { throw 'HOSTNAME_ is required' }
 
-$installDir = 'C:\Program Files\Woodstock'
-$configDir  = 'C:\ProgramData\woodstock'
 $dataDir    = 'C:\e2e'
 $toolsDir   = 'C:\e2e-tools'
 
@@ -95,37 +85,6 @@ if ($lab) {
     Write-Warning 'no lab NIC found'
 }
 
-Write-Host '=== Visual C++ runtime ==='
-# ws_client_daemon.exe imports VCRUNTIME140.dll: the CI builds against the MSVC
-# target with the dynamic CRT, so the binary cannot start on a clean Windows
-# without the Visual C++ 2015-2022 redistributable. Without it, every
-# invocation — including `install-service` — dies with exit code 0xC0000135
-# (STATUS_DLL_NOT_FOUND) and no message at all.
-#
-# This is a real deployment requirement of the product, not a quirk of the test
-# environment: it is installed here because a user would have to install it too.
-# Building with `-C target-feature=+crt-static` would remove the need entirely.
-if (-not (Test-Path 'C:\Windows\System32\VCRUNTIME140.dll')) {
-    Write-Host 'VCRUNTIME140.dll missing — installing the redistributable'
-    $redist = Join-Path $env:TEMP 'vc_redist.x64.exe'
-    Invoke-WebRequest -Uri 'https://aka.ms/vs/17/release/vc_redist.x64.exe' `
-                      -OutFile $redist -UseBasicParsing
-    $p = Start-Process -FilePath $redist -ArgumentList '/install', '/quiet', '/norestart' `
-                       -Wait -PassThru
-    # 3010 = success, reboot required. The DLL is usable straight away.
-    if ($p.ExitCode -ne 0 -and $p.ExitCode -ne 3010) {
-        throw "vc_redist returned $($p.ExitCode)"
-    }
-    if (-not (Test-Path 'C:\Windows\System32\VCRUNTIME140.dll')) {
-        throw 'the redistributable installed but VCRUNTIME140.dll is still absent'
-    }
-}
-
-Write-Host '=== install the agent ==='
-New-Item -ItemType Directory -Force -Path $installDir | Out-Null
-Copy-Item 'C:\packages\windows\ws_client_daemon.exe'  $installDir -Force
-Copy-Item 'C:\packages\windows\ws_client_console.exe' $installDir -Force
-
 Write-Host '=== hostname ==='
 # Renaming needs a reboot to take effect in Windows itself, but the agent
 # reports the name from config.yaml, which is what the server matches on.
@@ -133,21 +92,17 @@ if ((Get-CimInstance Win32_ComputerSystem).Name -ne $hostName) {
     Rename-Computer -NewName $hostName -Force -ErrorAction SilentlyContinue
 }
 
-Write-Host '=== minimal configuration ==='
-# install-service refuses to run without it. Only the fields the agent needs to
-# start: the enrollment bundle replaces this file wholesale in 30-certs.
-New-Item -ItemType Directory -Force -Path $configDir | Out-Null
-# WriteAllText with an explicit BOM-less encoding, not `Set-Content -Encoding
-# utf8`: PowerShell 5.1 writes a UTF-8 BOM, and the agent's YAML parser fails on
-# it with the thoroughly misleading "missing field `password` at line 1 column 2".
-$configText = @"
-hostname: $hostName
-bind: 0.0.0.0:3657
-password: e2e-shared-secret
-auto_update: false
-"@ -replace "`r`n", "`n"
-[System.IO.File]::WriteAllText((Join-Path $configDir 'config.yaml'), $configText + "`n",
-                               (New-Object System.Text.UTF8Encoding $false))
+Write-Host '=== no OneDrive ==='
+# It updates itself after the first logon and writes hundreds of MB under
+# C:\Users, which is backed up: the second backup would no longer be small.
+Get-ScheduledTask -TaskName 'OneDrive*' -ErrorAction SilentlyContinue |
+    Unregister-ScheduledTask -Confirm:$false -ErrorAction SilentlyContinue
+Get-Service -Name 'OneDrive*' -ErrorAction SilentlyContinue |
+    Set-Service -StartupType Disabled -ErrorAction SilentlyContinue
+Remove-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' `
+    -Name 'OneDrive*' -ErrorAction SilentlyContinue
+Get-Process -Name 'OneDrive*', 'FileCoAuth' -ErrorAction SilentlyContinue |
+    Stop-Process -Force -ErrorAction SilentlyContinue
 
 Write-Host '=== generate the data to back up ==='
 New-Item -ItemType Directory -Force -Path $toolsDir | Out-Null
@@ -155,24 +110,4 @@ Copy-Item 'C:\packages\gen-testdata.ps1'  $toolsDir -Force
 Copy-Item 'C:\packages\gen-checksums.ps1' $toolsDir -Force
 & (Join-Path $toolsDir 'gen-testdata.ps1') $dataDir
 
-Write-Host '=== register the service ==='
-# install-service also adds the firewall rule, and starts the service straight
-# away. Starting is expected to fail here — the agent has no certificates until
-# enrollment — so the failure is tolerated and 30-certs restarts it. Registering
-# is what matters: 10-service checks the service exists, not that it runs.
-$exe = Join-Path $installDir 'ws_client_daemon.exe'
-try {
-    & $exe --config-dir $configDir install-service 2>&1 | Write-Host
-} catch {
-    Write-Host "install-service reported: $_ (expected before enrollment)"
-}
-# Report the exit status rather than swallowing it: a silent failure here used
-# to surface only as "the service was not registered", with no cause.
-Write-Host "install-service exit code: $LASTEXITCODE"
-
-if (-not (Get-Service -Name 'woodstock_client_daemon' -ErrorAction SilentlyContinue)) {
-    throw 'the woodstock_client_daemon service was not registered'
-}
-
 Write-Host '=== ready ==='
-Get-Service -Name 'woodstock_client_daemon' | Format-List Name, Status, StartType
