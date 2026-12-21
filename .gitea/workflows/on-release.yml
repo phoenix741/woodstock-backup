@@ -325,16 +325,8 @@ jobs:
       # WiX is a .NET tool, pinned in .config/dotnet-tools.json. Its binaries are
       # covered by the OSMF EULA, accepted here by `-acceptEula` (see
       # docs/adr/0002).
+      # The .NET 10 SDK is part of the image of the Windows runner.
       # Also built for pull requests, so that the MSI can be tested before merging.
-      - name: Setup .NET (WiX)
-        if: matrix.os == 'windows-latest'
-        uses: actions/setup-dotnet@v4
-        env:
-          # The default folder, under Program Files, needs elevation.
-          DOTNET_INSTALL_DIR: ${{ runner.temp }}\dotnet
-        with:
-          dotnet-version: 10.0.x
-
       - name: Install WiX Toolset
         if: matrix.os == 'windows-latest'
         run: |
