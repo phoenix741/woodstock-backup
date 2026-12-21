@@ -25,6 +25,12 @@ CONFIG_DIR="/var/lib/woodstock/config"
 echo "=== lab network ==="
 bash /tmp/lab-net.sh "${LAB_IP}" 24
 
+echo "=== no background apt ==="
+# apt-daily starts at a random moment after boot and holds the dpkg lock: an
+# install or a removal of the suite would then fail for no fault of the package.
+systemctl disable --now --quiet apt-daily.timer apt-daily-upgrade.timer
+systemctl stop apt-daily.service apt-daily-upgrade.service
+
 echo "=== install server + admin CLI ==="
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq

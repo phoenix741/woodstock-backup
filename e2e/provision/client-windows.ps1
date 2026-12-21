@@ -92,6 +92,18 @@ if ((Get-CimInstance Win32_ComputerSystem).Name -ne $hostName) {
     Rename-Computer -NewName $hostName -Force -ErrorAction SilentlyContinue
 }
 
+Write-Host '=== no OneDrive ==='
+# It updates itself after the first logon and writes hundreds of MB under
+# C:\Users, which is backed up: the second backup would no longer be small.
+Get-ScheduledTask -TaskName 'OneDrive*' -ErrorAction SilentlyContinue |
+    Unregister-ScheduledTask -Confirm:$false -ErrorAction SilentlyContinue
+Get-Service -Name 'OneDrive*' -ErrorAction SilentlyContinue |
+    Set-Service -StartupType Disabled -ErrorAction SilentlyContinue
+Remove-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' `
+    -Name 'OneDrive*' -ErrorAction SilentlyContinue
+Get-Process -Name 'OneDrive*', 'FileCoAuth' -ErrorAction SilentlyContinue |
+    Stop-Process -Force -ErrorAction SilentlyContinue
+
 Write-Host '=== generate the data to back up ==='
 New-Item -ItemType Directory -Force -Path $toolsDir | Out-Null
 Copy-Item 'C:\packages\gen-testdata.ps1'  $toolsDir -Force
