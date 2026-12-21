@@ -340,7 +340,7 @@ jobs:
           dotnet wix extension add -acceptEula wix7 "WixToolset.Util.wixext/$wix" "WixToolset.Firewall.wixext/$wix" "WixToolset.UI.wixext/$wix"
           exit $LASTEXITCODE
         working-directory: client-rs
-        shell: pwsh
+        shell: powershell
 
       - name: Build MSI
         if: matrix.os == 'windows-latest'
@@ -364,7 +364,7 @@ jobs:
           dotnet wix msi validate -acceptEula wix7 $msi
           exit $LASTEXITCODE
         working-directory: client-rs
-        shell: pwsh
+        shell: powershell
 
       - name: Upload MSI artifact
         if: matrix.os == 'windows-latest'
