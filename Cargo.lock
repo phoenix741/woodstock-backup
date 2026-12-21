@@ -6843,7 +6843,6 @@ dependencies = [
  "prost",
  "prost-build",
  "rand 0.10.5",
- "rayon",
  "redis",
  "reflink-copy",
  "ring",
