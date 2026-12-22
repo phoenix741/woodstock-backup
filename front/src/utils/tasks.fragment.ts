@@ -227,6 +227,9 @@ export const ArchiveTaskStateFragmentDoc = graphql(/* GraphQL */ `
       percent
       fileCount
       archiveSize
+      failure {
+        ...ArchiveHostFailure
+      }
     }
   }
 `);

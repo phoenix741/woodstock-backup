@@ -36,16 +36,36 @@
       </tbody>
     </v-table>
   </v-card>
+
+  <v-card
+    v-for="failure in information.hostFailures"
+    :key="failure.hostname"
+    variant="tonal"
+    rounded="lg"
+    style="max-width: 720px"
+  >
+    <v-card-text>
+      <div class="text-body-1 font-weight-medium">{{ failure.hostname }}</div>
+      <ArchiveHostFailure :failure="failure" />
+    </v-card-text>
+  </v-card>
+
+  <div v-if="information.jobId">
+    <ArchiveLog :job-id="information.jobId" />
+  </div>
 </template>
 
 <script setup lang="ts">
+import { computed } from 'vue';
 import type { FragmentType } from '@/generated';
 import { useFragment } from '@/generated';
 import filesize from '@/utils/filesize';
 import { toNumber } from '../hosts/hosts.utils';
+import ArchiveHostFailure from '../archiving/ArchiveHostFailure.vue';
+import ArchiveLog from '../archiving/ArchiveLog.vue';
 import { EventArchiveInformationFragment } from './events.fragment';
 
 const props = defineProps<{ information: FragmentType<typeof EventArchiveInformationFragment> }>();
 
-const information = useFragment(EventArchiveInformationFragment, props.information);
+const information = computed(() => useFragment(EventArchiveInformationFragment, props.information));
 </script>
