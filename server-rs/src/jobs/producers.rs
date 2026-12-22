@@ -285,6 +285,13 @@ impl Producers {
     /// d'archivage ainsi que par tout déclenchement manuel qui ne cible pas
     /// un hôte précis (`host: None`).
     ///
+    /// Rien n'est enqueué si le profil n'existe plus ou ne sélectionne aucun hôte
+    /// (`NoHostSelected`), ni si un run de ce profil est déjà en file ou en cours
+    /// (`AlreadyActive`).
+    ///
+    /// # Errors
+    /// Retourne une erreur si la configuration ne peut pas être lue ou si Redis est
+    /// injoignable.
     #[instrument(skip(self, archiving))]
     pub async fn enqueue_archive_profile(
         &mut self,
