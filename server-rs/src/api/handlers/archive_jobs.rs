@@ -9,9 +9,10 @@ use axum::{
 use serde::Deserialize;
 use tokio_util::io::ReaderStream;
 
-use crate::api::services::archive_logs::{ArchiveJobId, ArchiveLog, ArchiveLogKind};
+use crate::api::services::archive_logs::{ArchiveJobId, ArchiveLog};
 use crate::api::{ApiError, ApiResult, ApiServerState};
 use crate::auth::authz::CurrentUser;
+use crate::jobs::layers::job_log::JobLogKind;
 
 /// Set to `true` when only the end of the log is returned.
 const LOG_TRUNCATED: &str = "x-log-truncated";
@@ -47,7 +48,7 @@ pub async fn get_archive_log(
     Path(job_id): Path<String>,
     Query(query): Query<ArchiveLogQuery>,
 ) -> ApiResult<Response> {
-    archive_log(&state, &current_user, &job_id, ArchiveLogKind::Full, &query).await
+    archive_log(&state, &current_user, &job_id, JobLogKind::Full, &query).await
 }
 
 /// Get the warnings and errors of an archive job
@@ -72,21 +73,14 @@ pub async fn get_archive_error_log(
     Path(job_id): Path<String>,
     Query(query): Query<ArchiveLogQuery>,
 ) -> ApiResult<Response> {
-    archive_log(
-        &state,
-        &current_user,
-        &job_id,
-        ArchiveLogKind::Errors,
-        &query,
-    )
-    .await
+    archive_log(&state, &current_user, &job_id, JobLogKind::Errors, &query).await
 }
 
 async fn archive_log(
     state: &ApiServerState,
     current_user: &CurrentUser,
     job_id: &str,
-    kind: ArchiveLogKind,
+    kind: JobLogKind,
     query: &ArchiveLogQuery,
 ) -> ApiResult<Response> {
     // A run covers hosts of several owners.

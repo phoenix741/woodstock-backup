@@ -8,18 +8,10 @@ use tokio::fs::File;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt};
 use ulid::Ulid;
 
-use crate::jobs::layers::job_log::job_log_path;
+use crate::jobs::layers::job_log::{job_log_path, JobLogKind};
 
 /// How much of the end of a log is displayed.
 const TAIL_BYTES: u64 = 1024 * 1024;
-
-/// Which of the two logs of a job.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ArchiveLogKind {
-    Full,
-    /// Warnings and errors only.
-    Errors,
-}
 
 /// The identifier of a job, in the only form that `new_job_id` gives it: it is safe in a file
 /// name and in an HTTP header.
@@ -40,13 +32,12 @@ impl ArchiveJobId {
 #[derive(Debug, PartialEq, Eq)]
 pub struct LogTail {
     pub content: Vec<u8>,
-    /// Size of the whole log.
-    pub size: u64,
     /// Whether the beginning is missing.
     pub truncated: bool,
 }
 
 /// An open log, and its size.
+#[derive(Debug)]
 pub struct ArchiveLog {
     file: File,
     size: u64,
@@ -56,12 +47,8 @@ impl ArchiveLog {
     /// The name of the file in `jobs_path`. Its prefix belongs to the archive jobs: the logs of
     /// the other kinds of jobs cannot be reached.
     #[must_use]
-    pub fn file_name(job_id: ArchiveJobId, kind: ArchiveLogKind) -> PathBuf {
-        job_log_path(
-            "archive",
-            &job_id.0.to_string(),
-            kind == ArchiveLogKind::Errors,
-        )
+    pub fn file_name(job_id: ArchiveJobId, kind: JobLogKind) -> PathBuf {
+        job_log_path("archive", &job_id.0.to_string(), kind)
     }
 
     /// Opens a log, or returns `None` if there is none.
@@ -71,7 +58,7 @@ impl ArchiveLog {
     pub async fn open(
         jobs_path: &std::path::Path,
         job_id: ArchiveJobId,
-        kind: ArchiveLogKind,
+        kind: JobLogKind,
     ) -> Result<Option<Self>> {
         let path = jobs_path.join(Self::file_name(job_id, kind));
         // A link could lead anywhere, and is not something that a job creates.
@@ -126,11 +113,7 @@ impl ArchiveLog {
                 content.truncate(err.valid_up_to());
             }
         }
-        Ok(LogTail {
-            content,
-            size: self.size,
-            truncated,
-        })
+        Ok(LogTail { content, truncated })
     }
 
     /// The whole log as it was when opened, to be streamed.

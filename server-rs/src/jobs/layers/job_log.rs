@@ -164,9 +164,21 @@ impl SpanLogEntry {
     }
 }
 
-/// Fichier de log d'un job dans `jobs_path` : tous les niveaux, ou WARN et ERROR seulement.
-pub(crate) fn job_log_path(job_type: &str, task_id: &str, errors_only: bool) -> PathBuf {
-    let suffix = if errors_only { "-error" } else { "" };
+/// Lequel des deux fichiers de log d'un job.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JobLogKind {
+    /// Tous les niveaux.
+    Full,
+    /// WARN et ERROR uniquement.
+    Errors,
+}
+
+/// Nom d'un fichier de log d'un job dans `jobs_path`.
+pub(crate) fn job_log_path(job_type: &str, task_id: &str, kind: JobLogKind) -> PathBuf {
+    let suffix = match kind {
+        JobLogKind::Full => "",
+        JobLogKind::Errors => "-error",
+    };
     PathBuf::from(format!("{job_type}-{task_id}{suffix}.log"))
 }
 
@@ -254,8 +266,12 @@ where
             "remove" | "refcnt" | "fsck" | "archive" => {
                 let task_id = ext.task_id.as_deref().unwrap_or("unknown");
                 self.open_entry(
-                    &self.jobs_path.join(job_log_path(&job_type, task_id, false)),
-                    &self.jobs_path.join(job_log_path(&job_type, task_id, true)),
+                    &self
+                        .jobs_path
+                        .join(job_log_path(&job_type, task_id, JobLogKind::Full)),
+                    &self
+                        .jobs_path
+                        .join(job_log_path(&job_type, task_id, JobLogKind::Errors)),
                 )
             }
             _ => return,
