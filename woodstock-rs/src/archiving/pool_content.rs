@@ -1,8 +1,6 @@
 //! Tells apart the errors that come from the pool, whatever their nature: they mean that the
 //! content is lost, not that something is wrong with the destination.
 
-use std::error::Error as StdError;
-use std::fmt;
 use std::io::{Error, ErrorKind, Result};
 use std::path::Path;
 
@@ -10,26 +8,9 @@ use crate::pool::PoolChunkWrapper;
 use crate::FileManifest;
 
 /// The content of a file cannot be read from the pool.
-#[derive(Debug)]
-pub(super) struct PoolReadError(Error);
-
-impl From<Error> for PoolReadError {
-    fn from(error: Error) -> Self {
-        Self(error)
-    }
-}
-
-impl fmt::Display for PoolReadError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "content unreadable in the pool")
-    }
-}
-
-impl StdError for PoolReadError {
-    fn source(&self) -> Option<&(dyn StdError + 'static)> {
-        Some(&self.0)
-    }
-}
+#[derive(Debug, thiserror::Error)]
+#[error("content unreadable in the pool")]
+pub(super) struct PoolReadError(#[from] Error);
 
 /// Checks that every chunk of `entry` is there, before anything is written for it.
 ///
