@@ -98,8 +98,8 @@ The planner. Must run as a single instance — see the module-level doc comment 
     * *Archive profiles*: `check_and_enqueue_due_archives` checks each `archiving.yml`
       profile's own `schedule_cron` against its persisted `ArchiveRunStatus.last_run` via
       `next_due_at` (`woodstock-rs/src/utils/cron_due.rs`), and enqueues one
-      `ArchiveJobData::Run` job per due profile, unless a run of that profile is already
-      queued or in progress — see [Periodic Archiving](ARCHIVING.md#concurrency).
+      `ArchiveJobData::Run` job per due profile, unless a run of that profile was just
+      enqueued or is in progress — see [Periodic Archiving](ARCHIVING.md#concurrency).
     * *Nightly*: `check_and_enqueue_nightly` checks `nightlySchedule` against a Redis-persisted
       last-run timestamp (same `next_due_at` mechanism) and enqueues
       `MaintenanceJobData::CleanupRefcnt` for orphaned chunk cleanup when due.
