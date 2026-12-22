@@ -1,18 +1,38 @@
 //! At most one queued or running archive run per profile.
 //!
-//! The claim is a Redis key holding the id of the job that owns the profile. It is not a
-//! `PoolLockRedis`: that lock belongs to the process that takes it and dies with its 30s
-//! heartbeat, whereas this claim is taken by the scheduler or the API server, waits in the
-//! queue with nobody to refresh it, then passes to a `job_worker` and has to survive every
-//! retry of the job. Being owned by a job id makes all of that possible:
+//! # Why a claim
 //!
-//! - taken before the job is pushed, for [`QUEUED_TTL`];
-//! - taken over by any execution of the *same* job, which refreshes it for [`RUNNING_TTL`];
-//! - released by its owner only, once the job is over;
-//! - left to expire if the job is lost.
+//! `last_run` is written when a run ends, so a profile stays due while its run is queued and
+//! while it executes. Without a trace of that run, the scheduler enqueues the profile again
+//! at every wakeup. The claim is that trace: a Redis key holding the id of the job that owns
+//! the profile, from before the job is pushed until it is over.
 //!
-//! A job must own the claim to run. So if a claim expires while its job is still waiting
-//! and the profile is enqueued again, the older job gives way instead of running as well.
+//! # Why not `PoolLockRedis`
+//!
+//! `PoolLockRedis` protects work done by one process: it belongs to the instance that took
+//! it, and expires 30s after that instance stops refreshing it. Here the protection has to
+//! follow a job from one process to another:
+//!
+//! 1. The scheduler, or the API server for a manual run, enqueues the job. The job then
+//!    waits, possibly for hours, and nobody works on it. A lock would have to be kept alive
+//!    by the process that enqueued it, and would be lost if that process restarted.
+//! 2. A `job_worker` picks the job up. It cannot take over a lock owned by an instance of
+//!    another process: it would be refused by the very lock that protects its job.
+//! 3. The worker dies. A lock would expire after 30s, but Apalis only hands the job to
+//!    another worker after [`ORPHAN_TIMEOUT_LONG`]. In between, the profile would look free
+//!    and be enqueued a second time.
+//!
+//! What gets written to the disk is work done by one process, and is protected by a
+//! `PoolLockRedis`: see `woodstock::archiving::with_destination_lock`.
+//!
+//! # Rules
+//!
+//! - The claim lasts [`QUEUED_TTL`] in the queue, then [`RUNNING_TTL`] after the last refresh
+//!   by the worker. A job lost for good therefore blocks its profile for a limited time.
+//! - The job id is the owner: any execution of the same job (retry, redelivery) takes the
+//!   claim over, and no other job can release it.
+//! - A job must own the claim to run. If the claim expired while the job was waiting and the
+//!   profile was enqueued again, the older job gives way instead of running as well.
 
 use std::time::Duration;
 
