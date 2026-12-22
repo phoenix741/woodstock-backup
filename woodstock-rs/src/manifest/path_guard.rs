@@ -78,10 +78,8 @@ impl ManifestGuard {
     }
 
     /// Compares the names as Windows does, for entries that a Windows host will write.
-    #[must_use]
-    pub fn with_windows_names(mut self, windows_names: bool) -> Self {
+    pub fn set_windows_names(&mut self, windows_names: bool) {
         self.windows_names = windows_names;
-        self
     }
 
     /// Takes the links of a manifest into account. `share_root` is where its entries go.
@@ -215,7 +213,8 @@ mod tests {
     #[test]
     fn the_names_of_a_windows_host_are_compared_as_windows_does() {
         let root = Path::new("");
-        let mut guard = ManifestGuard::new([root]).with_windows_names(true);
+        let mut guard = ManifestGuard::new([root]);
+        guard.set_windows_names(true);
         guard.register(root, &entry("Dir/Link", FileManifestType::Symlink));
 
         for refused in [
@@ -240,7 +239,8 @@ mod tests {
         let root = Path::new("");
         let same = ["ΟΔΟΣ", "οδοσ", "οδος"];
         for link in same {
-            let mut guard = ManifestGuard::new([root]).with_windows_names(true);
+            let mut guard = ManifestGuard::new([root]);
+            guard.set_windows_names(true);
             guard.register(root, &entry(link, FileManifestType::Symlink));
             for name in same {
                 let below = entry(&format!("{name}/file"), FileManifestType::RegularFile);

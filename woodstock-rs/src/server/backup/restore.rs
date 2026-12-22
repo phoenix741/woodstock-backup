@@ -399,7 +399,7 @@ impl<Clt: Client> BackupRestore<Clt> {
             is_windows_path(share) || is_windows_path(&destination_directory.to_string_lossy());
 
         let mut guard = self.guard.lock().await;
-        *guard = std::mem::take(&mut *guard).with_windows_names(windows_names);
+        guard.set_windows_names(windows_names);
 
         let entries = manifest.read_manifest_entries();
         pin_mut!(entries);
