@@ -8,14 +8,15 @@ use std::collections::HashSet;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
-use eyre::{eyre, Result};
-use futures::{pin_mut, StreamExt};
+use eyre::{eyre, Result, WrapErr};
+use futures::StreamExt;
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
 use super::confined_dir::{ConfinedDir, OnDisk};
 use super::dir_sync::archive_manifest;
 use crate::manifest::{IndexManifest, Manifest, ManifestGuard};
+use crate::proto::ProtobufReader;
 use crate::utils::path::{safe_share_prefix, vec_to_path};
 use crate::{FileManifest, FileManifestType};
 
@@ -37,12 +38,16 @@ pub(super) struct MirrorLayout {
 
 impl MirrorLayout {
     /// Reads the manifest of `share`. The result is incomplete if `cancel_token` fires.
+    ///
+    /// # Errors
+    /// Returns an error if the manifest cannot be read. Taking it for an empty one would
+    /// remove the whole share from the archive.
     pub(super) async fn read(
         backup_manifest: &Manifest,
         share: &str,
         all_shares: &[String],
         cancel_token: &CancellationToken,
-    ) -> Self {
+    ) -> Result<Self> {
         let share_root = safe_share_prefix(share);
         let share_roots: Vec<_> = all_shares.iter().map(|s| safe_share_prefix(s)).collect();
         let mut layout = Self {
@@ -63,26 +68,35 @@ impl MirrorLayout {
             ..Self::default()
         };
 
-        layout.read_entries(backup_manifest, cancel_token).await;
+        layout
+            .read_entries(backup_manifest, cancel_token)
+            .await
+            .wrap_err_with(|| format!("Cannot read the manifest of the share {share}"))?;
 
         let foreign_roots = share_roots
             .iter()
             .flat_map(|root| root.ancestors())
             .map(Path::to_path_buf);
         layout.required_dirs.extend(foreign_roots);
-        layout
+        Ok(layout)
     }
 
-    async fn read_entries(&mut self, backup_manifest: &Manifest, cancel_token: &CancellationToken) {
+    async fn read_entries(
+        &mut self,
+        backup_manifest: &Manifest,
+        cancel_token: &CancellationToken,
+    ) -> Result<()> {
         let root = self.share_root.clone();
         self.require(&root);
 
-        let entries = backup_manifest.read_manifest_entries();
-        pin_mut!(entries);
+        let mut reader =
+            ProtobufReader::<FileManifest>::new(&backup_manifest.manifest_path, true).await?;
+        let mut entries = reader.into_stream();
         while let Some(entry) = entries.next().await {
             if cancel_token.is_cancelled() {
-                return;
+                return Ok(());
             }
+            let entry = entry?;
             self.guard.register(&self.share_root, &entry);
             let Ok(path) = self.locate(&entry) else {
                 continue;
@@ -102,6 +116,7 @@ impl MirrorLayout {
         let guard = &self.guard;
         self.required_dirs
             .retain(|path| !guard.is_through_link(path));
+        Ok(())
     }
 
     /// Records `path` and its parents as required directories.

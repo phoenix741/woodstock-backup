@@ -644,6 +644,32 @@ async fn a_long_name_that_is_not_utf8_is_archived() {
     assert_eq!(std::fs::read(path).unwrap(), b"content");
 }
 
+/// An unreadable manifest is not an empty backup.
+#[tokio::test]
+async fn an_unreadable_manifest_fails_the_host_and_removes_nothing() {
+    let host = Fixture::new();
+    let file = host.file("file", b"content").await;
+    host.archive_and_settle(vec![file.clone()]).await;
+
+    let backup = host.backup(vec![file]).await;
+    let manifest = host.backups.get_manifest(HOST, backup.id, SHARE);
+    std::fs::remove_file(&manifest.manifest_path).unwrap();
+    let error = sync_host_dir_archive(
+        &host.backups,
+        host.pool_path(),
+        HOST,
+        &backup,
+        &host.destination(),
+        None,
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap_err();
+
+    assert!(format!("{error:#}").starts_with("Cannot read the manifest of the share /share: "));
+    assert_eq!(tree(&host.mirror()), ["file f:content"]);
+}
+
 /// A regular file whose content cannot be read from the pool.
 fn unreadable(path: &str) -> FileManifest {
     let mut entry = entry(path, FileManifestType::RegularFile, 0o644);

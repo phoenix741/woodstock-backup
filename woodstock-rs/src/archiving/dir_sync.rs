@@ -533,7 +533,7 @@ async fn sync_share(
         ..
     } = context;
 
-    let layout = MirrorLayout::read(backup_manifest, share, all_shares, cancel_token).await;
+    let layout = MirrorLayout::read(backup_manifest, share, all_shares, cancel_token).await?;
     if cancel_token.is_cancelled() {
         return Ok(ShareTotals::default());
     }
@@ -686,7 +686,7 @@ fn planned_changes<'a>(
             let archive_manifest = archive_manifest(&dest_root, share);
             let never_cancelled = CancellationToken::new();
             let layout =
-                MirrorLayout::read(&backup_manifest, share, &share_paths, &never_cancelled).await;
+                MirrorLayout::read(&backup_manifest, share, &share_paths, &never_cancelled).await?;
             let index = load_archive_manifest(host_dir.as_ref(), &archive_manifest).await?;
 
             let changes = compare_index_with_manifest(index, backup_manifest, |_| false);
