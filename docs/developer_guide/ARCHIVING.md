@@ -106,7 +106,7 @@ A refused entry is logged at `error!` and the others are processed. In `dir` mod
 
 The target of a link is never followed nor changed: absolute or with `..`, it is archived as is.
 
-**Restores** write through the agent, on a machine whose own links are legitimate (`/home` on another disk): the ones that the backup does not contain are followed. A malicious link left there by an earlier restore of another backup is one of them.
+**Restores** write through the agent, on a host whose own links are legitimate (`/home` on another disk): the ones that the backup does not contain are followed. A malicious link left there by an earlier restore of another backup is one of them.
 
 ### Chunk lifetime
 

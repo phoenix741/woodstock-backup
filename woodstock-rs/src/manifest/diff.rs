@@ -79,7 +79,7 @@ fn permissions_differ(old: &FileManifest, new: &FileManifest) -> bool {
     new.file_mode() != FileManifestType::Symlink && bits(new).is_some() && bits(old) != bits(new)
 }
 
-/// Streams the diff between `source` (the "before" state — e.g. a snapshot
+/// Streams the diff between `source` (the "before" state — e.g. an archive
 /// manifest already synced to a destination) and `target` (the "after" state
 /// — e.g. the backup manifest being synced to): `Add`/`Modify` entries carry
 /// `target`'s manifest data, `Remove` entries carry `source`'s.

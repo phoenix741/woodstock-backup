@@ -12,7 +12,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
 use super::confined_dir::{ConfinedDir, OnDisk};
-use super::dir_sync::snapshot_manifest;
+use super::dir_sync::archive_manifest;
 use crate::manifest::path_guard::relative_path;
 use crate::manifest::{Manifest, ManifestGuard};
 use crate::utils::path::{safe_share_prefix, vec_to_path};
@@ -56,7 +56,7 @@ impl MirrorPlan {
             manifest_names: all_shares
                 .iter()
                 .filter_map(|share| {
-                    let manifest = snapshot_manifest(Path::new(""), share);
+                    let manifest = archive_manifest(Path::new(""), share);
                     manifest.manifest_path.file_name().map(OsString::from)
                 })
                 .collect(),

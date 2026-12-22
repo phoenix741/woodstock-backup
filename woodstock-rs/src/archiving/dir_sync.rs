@@ -2,9 +2,9 @@
 //! onto a plain destination directory, touching only what actually changed
 //! since the last sync.
 //!
-//! Each share keeps a snapshot manifest at the destination root
+//! Each share keeps an archive manifest at the destination root
 //! (`<dest>/<hostname>/<mangled_share>.manifest`) recording the state that
-//! was last successfully synced there. On each run, that snapshot is diffed
+//! was last successfully synced there. On each run, that archive manifest is diffed
 //! against the backup's current share manifest (via
 //! [`crate::manifest::generate_compare_stream_from_manifests`]'s engine) and only the
 //! resulting `Add`/`Modify`/`Remove` entries are applied — no full re-copy.
@@ -49,7 +49,7 @@ pub struct DirSyncOutput {
     /// Entries that failed to materialize/remove, or that were refused
     /// because of their path, and were `error!`-logged — when non-zero for a
     /// share, those specific entries are excluded from that share's committed
-    /// snapshot (see [`sync_host_dir_archive`]) so the next run retries just
+    /// archive manifest (see [`sync_host_dir_archive`]) so the next run retries just
     /// them, instead of silently treating them as done.
     pub skipped: usize,
     /// Whether the run stopped early because of a user cancel — some shares
@@ -57,30 +57,31 @@ pub struct DirSyncOutput {
     pub cancelled: bool,
 }
 
-/// Snapshot manifest path for `share` at `dest_root` — also used by
+/// Archive manifest path for `share` at `dest_root` — also used by
 /// `ws_console archive diff` to dry-run the same comparison.
 #[must_use]
-pub fn snapshot_manifest(dest_root: &Path, share: &str) -> Manifest {
+pub fn archive_manifest(dest_root: &Path, share: &str) -> Manifest {
     Manifest::new(&mangle(share), dest_root)
 }
 
-/// Loads the snapshot manifest of a share, empty before its first run.
+/// Loads the archive manifest of a share, empty before its first run.
 ///
 /// The versions that did not check the paths may have let an entry of the
 /// share `/` take its place: reading a FIFO, for instance, would never end.
-async fn load_snapshot(
+async fn load_archive_manifest(
     host_dir: Option<&ConfinedDir>,
-    snapshot: &Manifest,
+    archive_manifest: &Manifest,
 ) -> Result<IndexManifest<FileManifest>> {
     let mut index = IndexManifest::new();
-    let (Some(host_dir), Some(name)) = (host_dir, snapshot.manifest_path.file_name()) else {
+    let (Some(host_dir), Some(name)) = (host_dir, archive_manifest.manifest_path.file_name())
+    else {
         return Ok(index);
     };
     if host_dir.inspect(Path::new(name))? != OnDisk::File {
         return Ok(index);
     }
 
-    let entries = snapshot.read_manifest_entries();
+    let entries = archive_manifest.read_manifest_entries();
     pin_mut!(entries);
     while let Some(entry) = entries.next().await {
         index.add(entry);
@@ -88,20 +89,20 @@ async fn load_snapshot(
     Ok(index)
 }
 
-/// Replaces the snapshot manifest of a share.
-async fn save_snapshot(
+/// Replaces the archive manifest of a share.
+async fn save_archive_manifest(
     host_dir: &ConfinedDir,
-    snapshot: &Manifest,
+    archive_manifest: &Manifest,
     entries: impl Stream<Item = FileManifest>,
 ) -> Result<()> {
-    if let Some(name) = snapshot.manifest_path.file_name().map(Path::new) {
+    if let Some(name) = archive_manifest.manifest_path.file_name().map(Path::new) {
         // The rename that ends `save_file` replaces anything but a directory.
         if host_dir.inspect(name)? == OnDisk::Directory {
             host_dir.remove(name)?;
         }
     }
     save_file(
-        &snapshot.manifest_path,
+        &archive_manifest.manifest_path,
         entries,
         true,
         CompressionFormat::Zstd,
@@ -337,8 +338,7 @@ async fn apply_changes(
 /// Checked once per task, like `tar_writer::run_writer`'s own `cancel_token`
 /// check: once `cancel_token` fires, every task still queued on this lane is
 /// reported [`MaterializeOutcome::Skipped`] rather than materialized —
-/// consistent with a real failure, so the caller's snapshot-commit gating
-/// (see [`sync_host_dir_archive`]) treats a cancelled run exactly like a
+/// consistent with a real failure, so the caller (see [`sync_host_dir_archive`]) treats a cancelled run exactly like a
 /// partially-failed one.
 fn materialize_lane(
     mut dispatch_rx: mpsc::Receiver<MaterializeTask>,
@@ -427,7 +427,7 @@ async fn aggregate_materialize_results(
 
 /// Syncs every share of `hostname`'s `backup` into
 /// `<destination_dir>/<hostname>/<share>/...`, applying only the diff
-/// between each share's snapshot manifest and its current backup manifest,
+/// between each share's archive manifest and its current backup manifest,
 /// plus what the disk lacks (see [`super::mirror_plan`]).
 ///
 /// `progress`, if given, has its `bytes`/`files` counters bumped by each
@@ -444,13 +444,13 @@ async fn aggregate_materialize_results(
 /// # Errors
 /// Returns an error if a manifest cannot be read or written, or if
 /// `<destination_dir>/<hostname>` is not a directory (`destination_dir` itself
-/// may be a link). On error, the snapshot manifest for the
+/// may be a link). On error, the archive manifest of the
 /// share being processed does not claim anything that is not on the disk, so
 /// the next run re-diffs from a known-good state rather than a half-applied one.
 ///
 /// Without an `Err`, a share whose entries were all applied gets its
-/// snapshot fully replaced by `backup_manifest`. If some entries were
-/// skipped (see [`DirSyncOutput::skipped`]), the snapshot is still
+/// archive manifest fully replaced by `backup_manifest`. If some entries were
+/// skipped (see [`DirSyncOutput::skipped`]), the archive manifest is still
 /// committed, minus exactly those entries (plus the old entry of a failed
 /// `Remove` or `Modify` whose old version is still on the disk, so that it is
 /// removed once it leaves the backup) — one stuck entry no longer freezes the
@@ -489,9 +489,10 @@ pub async fn sync_host_dir_archive(
             cancel_token: cancel_token.clone(),
         };
         let backup_manifest = backups.get_manifest(hostname, backup.id, share);
-        let snapshot = snapshot_manifest(&dest_root, share);
+        let archive_manifest = archive_manifest(&dest_root, share);
 
-        let totals = sync_share(&context, &share_paths, &backup_manifest, &snapshot).await?;
+        let totals =
+            sync_share(&context, &share_paths, &backup_manifest, &archive_manifest).await?;
         output.added += totals.added;
         output.modified += totals.modified;
         output.removed += totals.removed;
@@ -519,7 +520,7 @@ async fn sync_share(
     context: &ShareContext,
     all_shares: &[String],
     backup_manifest: &Manifest,
-    snapshot: &Manifest,
+    archive_manifest: &Manifest,
 ) -> Result<ShareTotals> {
     let ShareContext {
         host_dir,
@@ -540,9 +541,9 @@ async fn sync_share(
     if cancel_token.is_cancelled() {
         return Ok(ShareTotals::default());
     }
-    let index = load_snapshot(Some(host_dir), snapshot).await?;
+    let index = load_archive_manifest(Some(host_dir), archive_manifest).await?;
 
-    // The snapshot must stop claiming what is not on the disk *before* the
+    // The archive manifest must stop claiming what is not on the disk *before* the
     // directories are put back: if this run is interrupted in between, nothing
     // else would tell the next one that they lack their content.
     if plan.has_outdated() {
@@ -552,7 +553,7 @@ async fn sync_share(
                 .walk()
                 .filter(|entry| !outdated(&entry.manifest))
                 .map(|entry| entry.manifest.clone());
-            save_snapshot(host_dir, snapshot, stream::iter(kept)).await?;
+            save_archive_manifest(host_dir, archive_manifest, stream::iter(kept)).await?;
         }
     }
     for path in plan.misplaced_dirs() {
@@ -585,7 +586,7 @@ async fn sync_share(
     })
     .await?;
 
-    // Commit a snapshot reflecting what's actually on disk, not an
+    // Commit an archive manifest reflecting what's actually on disk, not an
     // all-or-nothing "every entry landed" gate: a single stuck entry
     // must not freeze the rest of the share's progress forever (it used
     // to — one skip meant the whole share re-diffed from scratch every
@@ -604,7 +605,7 @@ async fn sync_share(
     let plural = if skipped == 1 { "y" } else { "ies" };
     if cancel_token.is_cancelled() {
         warn!(
-            "dir archive for {hostname} (share {share}): snapshot not updated \
+            "dir archive for {hostname} (share {share}): archive manifest not updated \
              (cancelled, {skipped} entr{plural} skipped) — next run will retry"
         );
         return Ok(totals);
@@ -629,16 +630,16 @@ async fn sync_share(
         .read_manifest_entries()
         .filter(|entry| future::ready(!totals.failed.contains_key(&entry.path())));
     let left_in_place = not_replaced.into_iter().chain(totals.not_removed.drain(..));
-    save_snapshot(
+    save_archive_manifest(
         host_dir,
-        snapshot,
+        archive_manifest,
         survivors.chain(stream::iter(left_in_place)),
     )
     .await?;
 
     if skipped > 0 {
         warn!(
-            "dir archive for {hostname} (share {share}): snapshot partially updated \
+            "dir archive for {hostname} (share {share}): archive manifest partially updated \
              ({skipped} entr{plural} skipped) — next run will retry just those"
         );
     }
@@ -662,7 +663,7 @@ fn planned_changes<'a>(
 
         for share in &share_paths {
             let backup_manifest = backups.get_manifest(hostname, backup.id, share);
-            let snapshot = snapshot_manifest(&dest_root, share);
+            let archive_manifest = archive_manifest(&dest_root, share);
             let plan = MirrorPlan::inspect(
                 &backup_manifest,
                 share,
@@ -671,7 +672,7 @@ fn planned_changes<'a>(
                 &CancellationToken::new(),
             )
             .await?;
-            let index = load_snapshot(host_dir.as_deref(), &snapshot).await?;
+            let index = load_archive_manifest(host_dir.as_deref(), &archive_manifest).await?;
 
             let changes = compare_index_with_manifest(index, backup_manifest, |entry| {
                 plan.is_outdated(entry)
@@ -895,15 +896,16 @@ mod tests {
 
     /// An entry that fails to materialize (here: its chunk was never
     /// written to the pool) must not be silently treated as done — it must
-    /// stay excluded from the committed snapshot so the next run's diff
+    /// stay excluded from the committed archive manifest so the next run's diff
     /// still sees it as an `Add` and retries it, instead of the file
     /// permanently missing from the dir-mode archive with no error and no
     /// retry (see PR #107 review, and the later partial-commit fix:
-    /// `sync_host_dir_archive` used to leave the *entire* share's snapshot
+    /// `sync_host_dir_archive` used to leave the *entire* share's archive manifest
     /// uncommitted over one bad entry — it now commits everything else that
     /// did land, and only excludes the entry that didn't).
     #[tokio::test]
-    async fn skipped_entry_is_excluded_from_the_committed_snapshot_so_next_run_retries_it() {
+    async fn skipped_entry_is_excluded_from_the_committed_archive_manifest_so_next_run_retries_it()
+    {
         let tmp = tempfile::tempdir().unwrap();
         let config = Arc::new(Configuration::from_backup_path(tmp.path().to_path_buf()));
         let backups = Backups::new(config.clone());
@@ -946,7 +948,7 @@ mod tests {
         );
         assert!(!first.cancelled);
 
-        // Same still-missing chunk, second run: if the snapshot had been
+        // Same still-missing chunk, second run: if the archive manifest had been
         // committed anyway (the bug this test guards against), the diff
         // would now see the file as already synced and never retry it.
         let second = sync_host_dir_archive(
@@ -962,20 +964,20 @@ mod tests {
         .unwrap();
         assert_eq!(
             second.skipped, 1,
-            "the file entry, excluded from the committed snapshot, is retried"
+            "the file entry, excluded from the committed archive manifest, is retried"
         );
         assert_eq!(
             second.added, 0,
-            "the dir entry, already part of the committed snapshot, must not be re-added"
+            "the dir entry, already part of the committed archive manifest, must not be re-added"
         );
     }
 
     /// A `Remove` that fails must not be silently dropped from the new
-    /// snapshot — that would be worse than the old all-or-nothing gating: a
+    /// archive manifest — that would be worse than the old all-or-nothing gating: a
     /// file that was never actually deleted would permanently vanish from
     /// tracking, with `removed_file_count` at 0 and no diff ever surfacing
-    /// it again. The failed entry's old snapshot record must survive into
-    /// the new snapshot so the next run's diff still emits a `Remove` for
+    /// it again. The failed entry's old record must survive into
+    /// the new archive manifest so the next run's diff still emits a `Remove` for
     /// it and keeps retrying.
     ///
     /// Skipped as root: this forces the failure via the containing
@@ -985,7 +987,7 @@ mod tests {
     /// module's tests.
     #[cfg(unix)]
     #[tokio::test]
-    async fn failed_removal_keeps_its_entry_in_the_snapshot_so_next_run_retries_it() {
+    async fn failed_removal_keeps_its_entry_in_the_archive_manifest_so_next_run_retries_it() {
         use std::os::unix::fs::PermissionsExt;
 
         // SAFETY: geteuid() takes no arguments and has no preconditions.
@@ -1081,7 +1083,7 @@ mod tests {
 
         // Restore write permission and resync the *same* backup 2 manifest
         // again: if the failed removal's entry had been dropped from the
-        // snapshot instead of carried forward, this diff would now see
+        // archive manifest instead of carried forward, this diff would now see
         // "already gone on both sides" and never retry it — the file would
         // silently stay behind forever with no error and no further retry.
         std::fs::set_permissions(&hostname_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -1099,7 +1101,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             retry.removed, 1,
-            "the carried-forward snapshot entry must still trigger a Remove"
+            "the carried-forward archive manifest entry must still trigger a Remove"
         );
         assert_eq!(retry.skipped, 0);
         assert!(!hostname_dir.join("file.txt").exists());

@@ -1,5 +1,5 @@
 //! A manifest must not make a restore write out of its destination: a compromised agent
-//! chooses the content of the manifest, and the restore may be done on another machine.
+//! chooses the content of the manifest, and the restore may be done on another host.
 //!
 //! The restores go through [`RestoreBackupMachine`], as the ones of the job worker and of
 //! `ws_restore`, up to the real service of the agent.
@@ -225,7 +225,7 @@ async fn an_entry_below_a_link_that_is_not_selected_is_not_restored() {
 }
 
 #[tokio::test]
-async fn a_link_that_the_machine_already_has_stays_usable() {
+async fn a_link_that_the_host_already_has_stays_usable() {
     let host = Fixture::new();
     let elsewhere = host.tmp.path().join("elsewhere");
     std::fs::create_dir(&elsewhere).unwrap();

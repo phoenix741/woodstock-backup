@@ -12,7 +12,7 @@ use common::{dir, entry, symlink, tree, with_mode, Fixture, HOST, SHARE};
 use futures::StreamExt;
 use tokio_util::sync::CancellationToken;
 use woodstock::archiving::dir_sync::{
-    diff_host_dir_archive, dir_diff_total_size, snapshot_manifest, sync_host_dir_archive,
+    archive_manifest, diff_host_dir_archive, dir_diff_total_size, sync_host_dir_archive,
     DirSyncOutput,
 };
 use woodstock::config::Backup;
@@ -54,7 +54,7 @@ impl Fixture {
 
     /// What the archive manifest says is in the mirror.
     async fn archived_paths(&self) -> Vec<String> {
-        let manifest = snapshot_manifest(&self.destination().join(HOST), SHARE);
+        let manifest = archive_manifest(&self.destination().join(HOST), SHARE);
         let mut paths: Vec<_> = manifest
             .read_manifest_entries()
             .map(|entry| entry.path().display().to_string())
@@ -286,7 +286,7 @@ async fn an_entry_archived_out_of_the_destination_is_never_removed() {
     let host = Fixture::new();
     let outside = host.outside();
     let backup = host.backup(vec![]).await;
-    let archive_manifest = snapshot_manifest(&host.destination().join(HOST), SHARE);
+    let archive_manifest = archive_manifest(&host.destination().join(HOST), SHARE);
     let archived = vec![
         host.file("../../../outside/witness", b"untouched").await,
         host.file(&outside.join("witness").display().to_string(), b"untouched")

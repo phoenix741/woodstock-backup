@@ -247,7 +247,7 @@ impl<Clt: Client> BackupRestore<Clt> {
     /// Restores files for a specific share to a destination directory.
     ///
     /// The entries whose path leaves `destination_directory`, by itself or through a link
-    /// of the backup, are logged and not restored. The links that the machine has and the
+    /// of the backup, are logged and not restored. The links that the host has and the
     /// backup does not know are followed.
     ///
     /// # Arguments
