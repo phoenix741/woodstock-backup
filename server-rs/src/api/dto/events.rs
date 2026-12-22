@@ -97,6 +97,67 @@ pub struct EventHashConversionInformation {
     pub algorithm: ChunkAlgorithm,
 }
 
+#[derive(Enum, Debug, Copy, Clone, Eq, PartialEq)]
+#[graphql(remote = "woodstock::ArchiveErrorType")]
+pub enum ArchiveErrorType {
+    Other,
+    PoolUnreadable,
+    PermissionDenied,
+    NoSpace,
+    ReadOnly,
+    Conflict,
+    NotFound,
+}
+
+#[derive(SimpleObject, Clone)]
+pub struct ArchiveSkippedExample {
+    pub path: String,
+    /// The original error, only when it has no known type.
+    pub message: Option<String>,
+}
+
+/// The entries of one host missing from its archive for one type of error.
+#[derive(SimpleObject, Clone)]
+pub struct ArchiveSkippedEntries {
+    pub error_type: ArchiveErrorType,
+    pub count: BigIntScalar,
+    /// A few of them only.
+    pub examples: Vec<ArchiveSkippedExample>,
+}
+impl From<woodstock::ArchiveSkippedEntries> for ArchiveSkippedEntries {
+    fn from(skipped: woodstock::ArchiveSkippedEntries) -> Self {
+        Self {
+            error_type: skipped.error_type().into(),
+            count: BigIntScalar(skipped.count),
+            examples: skipped
+                .examples
+                .into_iter()
+                .map(|example| ArchiveSkippedExample {
+                    path: example.path,
+                    message: (!example.message.is_empty()).then_some(example.message),
+                })
+                .collect(),
+        }
+    }
+}
+
+/// Why a host is failed: a global error, or the entries that were skipped.
+#[derive(SimpleObject, Clone)]
+pub struct ArchiveHostFailure {
+    pub hostname: String,
+    pub message: String,
+    pub skipped: Vec<ArchiveSkippedEntries>,
+}
+impl From<woodstock::ArchiveHostFailure> for ArchiveHostFailure {
+    fn from(failure: woodstock::ArchiveHostFailure) -> Self {
+        Self {
+            hostname: failure.hostname,
+            message: failure.message,
+            skipped: failure.skipped.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
 #[derive(SimpleObject, Clone)]
 pub struct EventArchiveInformation {
     #[graphql(name = "profileName")]
@@ -112,6 +173,12 @@ pub struct EventArchiveInformation {
     #[graphql(name = "archiveSize")]
     pub archive_size: BigIntScalar,
     pub cancelled: bool,
+    /// Identifier of the job, to read its log. Not recorded by older versions.
+    #[graphql(name = "jobId")]
+    pub job_id: Option<String>,
+    /// Empty in the events of older versions, which only have `failedHosts`.
+    #[graphql(name = "hostFailures")]
+    pub host_failures: Vec<ArchiveHostFailure>,
 }
 
 #[derive(Union, Clone)]
@@ -233,6 +300,8 @@ impl From<woodstock::Event> for ApplicationEvent {
                     file_count: a.file_count as i32,
                     archive_size: BigIntScalar(a.archive_size),
                     cancelled: a.cancelled,
+                    job_id: (!a.job_id.is_empty()).then_some(a.job_id),
+                    host_failures: a.host_failures.into_iter().map(Into::into).collect(),
                 }),
             ),
         });

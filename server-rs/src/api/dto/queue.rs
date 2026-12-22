@@ -729,6 +729,8 @@ pub struct ArchiveHostState {
     /// `None` until this host reaches `Success`/`Failed` — see the format
     /// mapping documented on `woodstock::archiving::ArchiveHostState::archive_size`.
     pub archive_size: Option<BigIntScalar>,
+    /// Only set for a `Failed` host.
+    pub failure: Option<super::events::ArchiveHostFailure>,
 }
 impl From<woodstock::archiving::ArchiveHostState> for ArchiveHostState {
     fn from(s: woodstock::archiving::ArchiveHostState) -> Self {
@@ -739,6 +741,7 @@ impl From<woodstock::archiving::ArchiveHostState> for ArchiveHostState {
             percent: s.percent(),
             file_count: s.file_count,
             archive_size: s.archive_size.map(BigIntScalar),
+            failure: s.failure.map(Into::into),
             hostname: s.hostname,
         }
     }
