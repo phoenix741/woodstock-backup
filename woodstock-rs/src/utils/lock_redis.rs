@@ -942,6 +942,7 @@ impl PoolLockRedis {
                 Err(e) => {
                     error!("Failed to get Redis connection for heartbeat: {}", e);
                     *lost_flag.lock().await = true;
+                    cancel_token.cancel();
                     return;
                 }
             };
@@ -1808,6 +1809,30 @@ mod tests {
                 operation_name: Some(LockOperation::Pool(PoolLockOperation::Fsck)),
             })
         );
+
+        locked.unlock().await.unwrap();
+    }
+
+    /// Without a heartbeat the lock expires after [`LOCK_TTL`]: whoever holds it must be
+    /// told to stop, as for any other loss.
+    #[test(tokio::test)]
+    async fn test_redis_lock_is_lost_when_the_heartbeat_cannot_connect() {
+        let resource = test_resource("test_heartbeat_unreachable");
+        let mut lock = PoolLockRedis::new(&redis_url(), &resource, "test_heartbeat")
+            .await
+            .unwrap();
+        // The lock itself is taken on the connection already open; only the heartbeat opens
+        // another one.
+        lock.client = Client::open("redis://127.0.0.1:1").unwrap();
+        let locked = lock.lock_exclusive().await.unwrap();
+
+        tokio::time::timeout(
+            Duration::from_secs(LOCK_TTL),
+            locked.cancellation_token().cancelled(),
+        )
+        .await
+        .expect("the holder must be told that the lock is lost");
+        assert!(locked.check_valid().await.is_err());
 
         locked.unlock().await.unwrap();
     }
