@@ -179,7 +179,12 @@ impl ManifestGuard {
             return path.to_path_buf();
         }
         path.components()
-            .map(|name| trim_windows(&name.as_os_str().to_string_lossy()).to_lowercase())
+            .map(|name| {
+                trim_windows(&name.as_os_str().to_string_lossy())
+                    .chars()
+                    .flat_map(fold_case)
+                    .collect::<String>()
+            })
             .collect()
     }
 }
@@ -187,6 +192,18 @@ impl ManifestGuard {
 /// The part of a name that Windows keeps.
 fn trim_windows(name: &str) -> &str {
     name.trim_end_matches(['.', ' '])
+}
+
+/// The form shared by the cases of a letter. Windows compares the names one character at a
+/// time, whereas `str::to_lowercase` treats a sigma that ends a word differently. Going
+/// through the upper case, unless it has several characters, gathers its two lower cases.
+fn fold_case(letter: char) -> impl Iterator<Item = char> {
+    let mut upper = letter.to_uppercase();
+    let upper = match (upper.next(), upper.next()) {
+        (Some(upper), None) => upper,
+        _ => letter,
+    };
+    upper.to_lowercase()
 }
 
 #[cfg(test)]
@@ -224,6 +241,21 @@ mod tests {
         for accepted in ["dir/other", "Dir/link2/file", ".hidden"] {
             let checked = guard.check(root, &entry(accepted, FileManifestType::RegularFile));
             assert_eq!(checked, Ok(PathBuf::from(accepted)));
+        }
+    }
+
+    /// The lower case of a sigma depends on its position in the word, not the name of a file.
+    #[test]
+    fn the_case_of_a_windows_name_does_not_depend_on_the_position_of_a_letter() {
+        let root = Path::new("");
+        let same = ["ΟΔΟΣ", "οδοσ", "οδος"];
+        for link in same {
+            let mut guard = ManifestGuard::new([root]).with_windows_names(true);
+            guard.register(root, &entry(link, FileManifestType::Symlink));
+            for name in same {
+                let below = entry(&format!("{name}/file"), FileManifestType::RegularFile);
+                assert!(guard.check(root, &below).is_err(), "{name} below {link}");
+            }
         }
     }
 
