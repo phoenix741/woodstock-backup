@@ -4,6 +4,8 @@
 //! Control List system.
 
 use std::collections::HashSet;
+use std::fs::File;
+use std::os::fd::AsRawFd;
 use std::path::Path;
 
 use eyre::Result;
@@ -116,4 +118,17 @@ pub fn restore_acl(file: &Path, acls: &[FileManifestAcl]) -> Result<()> {
 
     acls_writer.write_acl(file)?;
     Ok(())
+}
+
+/// Like [`restore_acl`], on an open file: whatever happens to its path meanwhile, no other
+/// file can be reached.
+///
+/// # Errors
+/// Same as [`restore_acl`], and if `/proc` is not mounted.
+pub fn restore_acl_to_file(file: &File, acls: &[FileManifestAcl]) -> Result<()> {
+    // `posix_acl` only takes paths. This one always designates the open file itself.
+    restore_acl(
+        Path::new(&format!("/proc/self/fd/{}", file.as_raw_fd())),
+        acls,
+    )
 }

@@ -1,0 +1,572 @@
+//! What a directory mirror looks like on disk after each run, and that nothing below its
+//! destination, nor any manifest, can make a run touch something out of it.
+
+#![cfg(unix)]
+
+mod common;
+
+use std::os::unix::fs::{symlink as fs_symlink, FileTypeExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+
+use common::{dir, entry, symlink, tree, with_mode, Fixture, HOST, SHARE};
+use tokio_util::sync::CancellationToken;
+use woodstock::archiving::dir_sync::{
+    diff_host_dir_archive, dir_diff_total_size, sync_host_dir_archive, DirSyncOutput,
+};
+use woodstock::config::Backup;
+use woodstock::{EntryType, FileManifest, FileManifestType};
+
+impl Fixture {
+    async fn sync(&self, backup: &Backup) -> DirSyncOutput {
+        sync_host_dir_archive(
+            &self.backups,
+            self.pool_path(),
+            HOST,
+            backup,
+            &self.destination(),
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap()
+    }
+
+    async fn archive(&self, entries: Vec<FileManifest>) -> DirSyncOutput {
+        let backup = self.backup(entries).await;
+        self.sync(&backup).await
+    }
+
+    /// Runs, then checks that running again on the same backup finds nothing to do.
+    async fn archive_and_settle(&self, entries: Vec<FileManifest>) -> DirSyncOutput {
+        let backup = self.backup(entries).await;
+        let output = self.sync(&backup).await;
+        assert_eq!(output.skipped, 0, "{output:?}");
+        let again = self.sync(&backup).await;
+        assert_eq!(counts(&again), (0, 0, 0, 0), "a second run changes nothing");
+        output
+    }
+
+    fn mirror(&self) -> PathBuf {
+        self.destination().join(HOST).join("share")
+    }
+
+    fn assert_outside_untouched(&self) {
+        assert_eq!(tree(&self.outside()), ["witness f:untouched"]);
+        assert_eq!(mode(&self.outside()), 0o755);
+        assert_eq!(mode(&self.outside().join("witness")), 0o644);
+    }
+}
+
+fn counts(output: &DirSyncOutput) -> (usize, usize, usize, usize) {
+    (
+        output.added,
+        output.modified,
+        output.removed,
+        output.skipped,
+    )
+}
+
+fn mode(path: &Path) -> u32 {
+    std::fs::symlink_metadata(path)
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777
+}
+
+/// Replaces whatever is at `path` with a link.
+fn plant_link(target: &Path, path: &Path) {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_dir() => std::fs::remove_dir_all(path).unwrap(),
+        Ok(_) => std::fs::remove_file(path).unwrap(),
+        Err(_) => {}
+    }
+    fs_symlink(target, path).unwrap();
+}
+
+#[tokio::test]
+async fn a_broken_link_becomes_a_directory_with_content() {
+    let host = Fixture::new();
+    host.archive_and_settle(vec![symlink("skill", "../missing")])
+        .await;
+
+    let file = host.file("skill/LICENSE", b"MIT").await;
+    let output = host.archive_and_settle(vec![dir("skill"), file]).await;
+
+    assert_eq!(counts(&output), (1, 1, 0, 0));
+    assert_eq!(tree(&host.mirror()), ["skill d", "skill/LICENSE f:MIT"]);
+}
+
+#[tokio::test]
+async fn a_directory_with_content_becomes_a_link() {
+    let host = Fixture::new();
+    let file = host.file("skill/deep/LICENSE", b"MIT").await;
+    host.archive_and_settle(vec![dir("skill"), dir("skill/deep"), file])
+        .await;
+
+    let output = host
+        .archive_and_settle(vec![symlink("skill", "../elsewhere")])
+        .await;
+
+    assert_eq!(counts(&output), (0, 1, 2, 0));
+    assert_eq!(tree(&host.mirror()), ["skill l:../elsewhere"]);
+}
+
+#[tokio::test]
+async fn a_changed_link_target_is_applied() {
+    let host = Fixture::new();
+    host.archive_and_settle(vec![symlink("current", "v1")])
+        .await;
+
+    let output = host
+        .archive_and_settle(vec![symlink("current", "v2")])
+        .await;
+
+    assert_eq!(counts(&output), (0, 1, 0, 0));
+    assert_eq!(tree(&host.mirror()), ["current l:v2"]);
+}
+
+#[tokio::test]
+async fn a_file_and_the_other_types_replace_each_other() {
+    let host = Fixture::new();
+    let file = host.file("x", b"file").await;
+    let child = host.file("x/child", b"child").await;
+    let fifo = entry("x", FileManifestType::Fifo, 0o644);
+
+    for (entries, expected) in [
+        (vec![file.clone()], vec!["x f:file"]),
+        (
+            vec![dir("x"), child.clone()],
+            vec!["x d", "x/child f:child"],
+        ),
+        (vec![file.clone()], vec!["x f:file"]),
+        (vec![symlink("x", "y")], vec!["x l:y"]),
+        (vec![file.clone()], vec!["x f:file"]),
+        (vec![fifo.clone()], vec!["x special"]),
+        (vec![dir("x"), child], vec!["x d", "x/child f:child"]),
+        (vec![fifo], vec!["x special"]),
+        (vec![symlink("x", "y")], vec!["x l:y"]),
+    ] {
+        host.archive_and_settle(entries).await;
+        assert_eq!(tree(&host.mirror()), expected);
+    }
+    host.archive(vec![entry("x", FileManifestType::Fifo, 0o644)])
+        .await;
+    let kind = std::fs::symlink_metadata(host.mirror().join("x")).unwrap();
+    assert!(kind.file_type().is_fifo());
+}
+
+/// A manifest does not have to list every directory: the link is then removed, not modified.
+#[tokio::test]
+async fn a_link_becomes_a_directory_that_the_manifest_does_not_list() {
+    let host = Fixture::new();
+    host.archive_and_settle(vec![symlink("a", "../missing")])
+        .await;
+
+    let file = host.file("a/file", b"content").await;
+    host.archive_and_settle(vec![file]).await;
+
+    assert_eq!(tree(&host.mirror()), ["a d", "a/file f:content"]);
+}
+
+#[tokio::test]
+async fn a_permission_change_alone_does_not_read_the_pool() {
+    let host = Fixture::new();
+    let file = host.file("dir/file", b"content").await;
+    host.archive_and_settle(vec![dir("dir"), file.clone()])
+        .await;
+
+    std::fs::remove_dir_all(host.pool_path()).unwrap();
+    let backup = host
+        .backup(vec![with_mode(dir("dir"), 0o700), with_mode(file, 0o600)])
+        .await;
+    let size = dir_diff_total_size(&host.backups, HOST, &backup, &host.destination())
+        .await
+        .unwrap();
+    let output = host.sync(&backup).await;
+
+    assert_eq!(size, 0, "nothing to transfer");
+    assert_eq!(counts(&output), (0, 2, 0, 0));
+    assert_eq!(mode(&host.mirror().join("dir")), 0o700);
+    assert_eq!(mode(&host.mirror().join("dir/file")), 0o600);
+    assert_eq!(tree(&host.mirror()), ["dir d", "dir/file f:content"]);
+    assert_eq!(counts(&host.sync(&backup).await), (0, 0, 0, 0));
+}
+
+#[tokio::test]
+async fn the_owner_keeps_access_to_a_directory_whose_mode_changes() {
+    let host = Fixture::new();
+    host.archive_and_settle(vec![dir("dir")]).await;
+    host.archive_and_settle(vec![with_mode(dir("dir"), 0o040)])
+        .await;
+    assert_eq!(mode(&host.mirror().join("dir")), 0o740);
+}
+
+#[tokio::test]
+async fn a_link_to_an_existing_directory_becomes_a_directory_with_content() {
+    let host = Fixture::new();
+    host.archive_and_settle(vec![symlink("dir", host.outside())])
+        .await;
+
+    let file = host.file("dir/file", b"content").await;
+    let entries = vec![with_mode(dir("dir"), 0o700), file];
+    host.archive_and_settle(entries).await;
+
+    host.assert_outside_untouched();
+    assert_eq!(tree(&host.mirror()), ["dir d", "dir/file f:content"]);
+}
+
+#[tokio::test]
+async fn an_entry_below_a_link_of_the_same_manifest_is_refused() {
+    let host = Fixture::new();
+    let outside = host.outside();
+    let entries = vec![
+        host.file("link/before", b"evil").await,
+        symlink("link", &outside),
+        dir("link/dir"),
+        host.file("link/file", b"evil").await,
+        host.file("link/sub/file", b"evil").await,
+        symlink("link/other", "target"),
+        host.file("legit", b"content").await,
+    ];
+
+    let output = host.archive(entries).await;
+
+    host.assert_outside_untouched();
+    assert_eq!(counts(&output), (2, 0, 0, 5));
+    let expected = [
+        "legit f:content".to_string(),
+        format!("link l:{}", outside.display()),
+    ];
+    assert_eq!(tree(&host.mirror()), expected);
+}
+
+#[tokio::test]
+async fn an_absolute_path_or_a_parent_component_is_refused() {
+    let host = Fixture::new();
+    let outside = host.outside();
+    let absolute = outside.join("absolute").display().to_string();
+    let entries = vec![
+        host.file(&absolute, b"evil").await,
+        dir(&outside.join("dir").display().to_string()),
+        host.file("../../../outside/parent", b"evil").await,
+        host.file("a/../../../../outside/nested", b"evil").await,
+        host.file("..\\..\\..\\outside\\backslash", b"evil").await,
+        symlink("../../../outside/link", "target"),
+        dir(".."),
+        host.file("legit", b"content").await,
+    ];
+    let backup = host.backup(entries).await;
+
+    for expected in [(1, 0, 0, 7), (0, 0, 0, 7)] {
+        let output = host.sync(&backup).await;
+        host.assert_outside_untouched();
+        assert_eq!(counts(&output), expected);
+        assert_eq!(tree(&host.mirror()), ["legit f:content"]);
+    }
+}
+
+/// Archives written before the paths were checked may list such entries as archived.
+#[tokio::test]
+async fn an_entry_archived_out_of_the_destination_is_never_removed() {
+    let host = Fixture::new();
+    let outside = host.outside();
+    let backup = host.backup(vec![]).await;
+    let archive_manifest =
+        woodstock::archiving::dir_sync::snapshot_manifest(&host.destination().join(HOST), SHARE);
+    let archived = vec![
+        host.file("../../../outside/witness", b"untouched").await,
+        host.file(&outside.join("witness").display().to_string(), b"untouched")
+            .await,
+        dir("../../../outside"),
+    ];
+    woodstock::proto::save_file(
+        &archive_manifest.manifest_path,
+        futures::stream::iter(archived),
+        true,
+        woodstock::utils::compression::CompressionFormat::Zstd,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(counts(&host.sync(&backup).await), (0, 0, 0, 3));
+    host.assert_outside_untouched();
+    assert_eq!(counts(&host.sync(&backup).await), (0, 0, 0, 0));
+}
+
+#[tokio::test]
+async fn a_path_with_empty_or_current_components_stays_in_place() {
+    let host = Fixture::new();
+    let file = host.file("./a//./b", b"content").await;
+    host.archive_and_settle(vec![file]).await;
+    assert_eq!(tree(&host.mirror()), ["a d", "a/b f:content"]);
+}
+
+#[tokio::test]
+async fn a_link_keeps_an_absolute_or_parent_target_as_is() {
+    let host = Fixture::new();
+    let outside = host.outside();
+    host.archive_and_settle(vec![
+        symlink("absolute", &outside),
+        symlink("relative", "../../../outside"),
+        symlink("dangling", "/nowhere/../x"),
+    ])
+    .await;
+
+    host.assert_outside_untouched();
+    let expected = [
+        format!("absolute l:{}", outside.display()),
+        "dangling l:/nowhere/../x".to_string(),
+        "relative l:../../../outside".to_string(),
+    ];
+    assert_eq!(tree(&host.mirror()), expected);
+}
+
+#[tokio::test]
+async fn the_destination_itself_may_be_a_link() {
+    let host = Fixture::new();
+    let disk = host.tmp.path().join("disk");
+    std::fs::create_dir(&disk).unwrap();
+    fs_symlink(&disk, host.destination()).unwrap();
+
+    let file = host.file("dir/file", b"content").await;
+    host.archive_and_settle(vec![dir("dir"), file]).await;
+
+    let expected = ["dir d", "dir/file f:content"];
+    assert_eq!(tree(&disk.join(HOST).join("share")), expected);
+}
+
+/// A link found on the disk where the manifests both have a directory, as left by the
+/// versions that missed the change: on the parent, then on an intermediate parent.
+#[tokio::test]
+async fn nothing_goes_through_a_link_found_in_the_archive() {
+    for planted in ["a", "a/b"] {
+        let host = Fixture::new();
+        let outside = host.outside();
+        std::fs::create_dir_all(outside.join("b")).unwrap();
+        for path in ["b/removed", "removed", "b/chmod", "chmod"] {
+            std::fs::write(outside.join(path), b"theirs").unwrap();
+        }
+        let modes = || ["", "b", "b/chmod", "chmod"].map(|path| mode(&outside.join(path)));
+        let before = (tree(&outside), modes());
+
+        let old = vec![
+            dir("a"),
+            dir("a/b"),
+            host.file("a/b/kept", b"kept").await,
+            host.file("a/b/removed", b"old").await,
+            host.file("a/b/chmod", b"chmod").await,
+        ];
+        host.archive(old.clone()).await;
+        plant_link(&outside, &host.mirror().join(planted));
+
+        let new = vec![
+            with_mode(dir("a"), 0o700),
+            with_mode(dir("a/b"), 0o700),
+            old[2].clone(),
+            with_mode(old[4].clone(), 0o600),
+            host.file("a/b/created", b"new").await,
+        ];
+        host.archive_and_settle(new).await;
+
+        assert_eq!((tree(&outside), modes()), before, "link on {planted}");
+        let expected = [
+            "a d",
+            "a/b d",
+            "a/b/chmod f:chmod",
+            "a/b/created f:new",
+            "a/b/kept f:kept",
+        ];
+        assert_eq!(tree(&host.mirror()), expected, "link on {planted}");
+    }
+}
+
+/// The archive manifest is already up to date, the disk is not.
+#[tokio::test]
+async fn an_archive_out_of_step_with_its_manifest_is_repaired_in_one_run() {
+    let host = Fixture::new();
+    let outside = host.outside();
+    let backup = host
+        .backup(vec![
+            dir("was-link"),
+            dir("was-link/deep"),
+            host.file("was-link/deep/file", b"content").await,
+            symlink("was-dir", "target"),
+            symlink("was-other-link", "new"),
+            dir("missing"),
+            host.file("missing/file", b"content").await,
+            host.file("untouched", b"content").await,
+        ])
+        .await;
+    host.sync(&backup).await;
+    let expected = tree(&host.mirror());
+
+    let mirror = host.mirror();
+    plant_link(&outside, &mirror.join("was-link"));
+    std::fs::remove_file(mirror.join("was-dir")).unwrap();
+    std::fs::create_dir_all(mirror.join("was-dir/sub")).unwrap();
+    plant_link(Path::new("old"), &mirror.join("was-other-link"));
+    std::fs::remove_dir_all(mirror.join("missing")).unwrap();
+
+    let planned = diff_host_dir_archive(&host.backups, HOST, &backup, &host.destination())
+        .await
+        .unwrap();
+    assert_eq!(planned.len(), 7, "a dry run announces the repair");
+
+    let output = host.sync(&backup).await;
+    assert_eq!(counts(&output), (0, 7, 0, 0));
+    assert_eq!(tree(&mirror), expected);
+    host.assert_outside_untouched();
+    assert_eq!(counts(&host.sync(&backup).await), (0, 0, 0, 0));
+}
+
+/// Interrupted between the replacement of the directory and the copy of its content.
+#[tokio::test]
+async fn an_interrupted_repair_is_finished_by_the_next_run() {
+    let host = Fixture::new();
+    let file = host.file("dir/file", b"content").await;
+    let backup = host.backup(vec![dir("dir"), file]).await;
+    host.sync(&backup).await;
+    plant_link(Path::new("missing"), &host.mirror().join("dir"));
+
+    // The content cannot be read, as if the run had died before copying it.
+    let hidden = host.tmp.path().join("hidden-pool");
+    std::fs::rename(host.pool_path(), &hidden).unwrap();
+    assert_eq!(host.sync(&backup).await.skipped, 1);
+    std::fs::rename(&hidden, host.pool_path()).unwrap();
+
+    assert_eq!(host.sync(&backup).await.skipped, 0);
+    assert_eq!(tree(&host.mirror()), ["dir d", "dir/file f:content"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replaced_parent_is_ready_before_its_many_children() {
+    const PARENTS: usize = 8;
+    const CHILDREN: usize = 60;
+
+    let host = Fixture::new();
+    let outside = host.outside();
+    let name = |parent: usize| format!("parent-{parent}");
+    host.archive_and_settle((0..PARENTS).map(|p| symlink(&name(p), &outside)).collect())
+        .await;
+
+    // Children first: the order of a manifest is not guaranteed.
+    let mut entries = Vec::new();
+    for parent in 0..PARENTS {
+        for child in 0..CHILDREN {
+            let path = format!("{}/sub/{child}", name(parent));
+            entries.push(host.file(&path, path.as_bytes()).await);
+        }
+        entries.push(dir(&format!("{}/sub", name(parent))));
+        entries.push(dir(&name(parent)));
+    }
+    let output = host.archive_and_settle(entries).await;
+
+    host.assert_outside_untouched();
+    assert_eq!(
+        counts(&output),
+        (PARENTS * (CHILDREN + 1), PARENTS, 0, 0),
+        "{output:?}"
+    );
+    assert_eq!(tree(&host.mirror()).len(), PARENTS * (CHILDREN + 2));
+
+    // And back: a whole tree replaced by a link while its children are removed.
+    let output = host
+        .archive_and_settle((0..PARENTS).map(|p| symlink(&name(p), &outside)).collect())
+        .await;
+    host.assert_outside_untouched();
+    assert_eq!(
+        counts(&output),
+        (0, PARENTS, PARENTS * (CHILDREN + 1), 0),
+        "{output:?}"
+    );
+}
+
+/// `/` and `/home` are written in the same tree: a link of the first must not divert the
+/// second.
+#[tokio::test]
+async fn a_share_does_not_divert_another_one() {
+    let host = Fixture::new();
+    let outside = host.outside();
+    let home = vec![host.file("file", b"content").await];
+    for order in [["/", "/home"], ["/home", "/"]] {
+        let shares = order.map(|share| {
+            let entries = match share {
+                "/" => vec![symlink("home", &outside), dir("etc")],
+                _ => home.clone(),
+            };
+            (share, entries)
+        });
+        let backup = host.backup_shares(shares.to_vec()).await;
+        let output = host.sync(&backup).await;
+
+        assert_eq!(output.skipped, 1);
+        host.assert_outside_untouched();
+        let root = host.destination().join(HOST);
+        assert_eq!(tree(&root.join("home")), ["file f:content"]);
+        assert!(root.join("etc").is_dir());
+    }
+}
+
+/// The share `/` is written beside the archive manifests of the host.
+#[tokio::test]
+async fn a_share_does_not_replace_an_archive_manifest() {
+    let host = Fixture::new();
+    let outside = host.outside();
+    let entries = vec![
+        entry("%2F.manifest", FileManifestType::Fifo, 0o644),
+        symlink("%2Fhome.manifest", outside.join("witness")),
+        dir("etc"),
+    ];
+    let backup = host
+        .backup_shares(vec![("/", entries), ("/home", vec![dir("user")])])
+        .await;
+
+    assert_eq!(counts(&host.sync(&backup).await), (2, 0, 0, 2));
+    assert_eq!(counts(&host.sync(&backup).await), (0, 0, 0, 2));
+    host.assert_outside_untouched();
+}
+
+#[tokio::test]
+async fn a_dry_run_reports_what_a_run_applies() {
+    let host = Fixture::new();
+    let file = host.file("file", b"content").await;
+    let old = vec![dir("a"), symlink("b", "old"), dir("c"), file.clone()];
+    host.archive(old).await;
+    let new = vec![
+        symlink("a", "target"),
+        symlink("b", "new"),
+        with_mode(dir("c"), 0o700),
+        file,
+        dir("../escape"),
+    ];
+    let backup = host.backup(new).await;
+
+    let planned = diff_host_dir_archive(&host.backups, HOST, &backup, &host.destination())
+        .await
+        .unwrap();
+    let mut paths: Vec<_> = planned
+        .iter()
+        .map(|entry| (entry.entry_type(), entry.path().display().to_string()))
+        .collect();
+    paths.sort_by(|a, b| a.1.cmp(&b.1));
+
+    let modified = |path: &str| (EntryType::Modify, path.to_string());
+    assert_eq!(paths, [modified("a"), modified("b"), modified("c")]);
+}
+
+/// A name as long as the filesystem allows, not valid UTF-8.
+#[tokio::test]
+async fn a_long_name_that_is_not_utf8_is_archived() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let host = Fixture::new();
+    let mut name = vec![b'x'; 250];
+    name[0] = 0xff;
+    let mut file = host.file("placeholder", b"content").await;
+    file.path.clone_from(&name);
+    host.archive_and_settle(vec![file]).await;
+
+    let path = host.mirror().join(std::ffi::OsStr::from_bytes(&name));
+    assert_eq!(std::fs::read(path).unwrap(), b"content");
+}

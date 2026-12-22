@@ -9,9 +9,11 @@
 //! the incremental directory-mirror writer. Every writer runs under
 //! [`with_destination_lock`].
 
+pub mod confined_dir;
 pub mod destination_lock;
 pub mod dir_sync;
 pub mod fs_materialize;
+mod mirror_plan;
 pub mod state;
 pub mod tar_writer;
 

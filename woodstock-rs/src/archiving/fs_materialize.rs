@@ -1,16 +1,13 @@
 //! Lightweight, archive-oriented filesystem materializer for the incremental
 //! `dir` archiving format.
 //!
-//! Special nodes, symlinks, and permission bits are restored via
-//! [`crate::utils::restore_metadata`] — the same logic `client-rs`'s
-//! `create_file_from_manifest` uses for a real restore, so the two can never
-//! diverge on e.g. which `stats` field a device node's major/minor comes
-//! from. For regular files, xattrs/ACLs are also attempted best-effort
-//! (warned, not fatal, on failure) via the same shared module — not for
-//! directories (`restore_xattr` opens with `O_WRONLY`, which fails with
-//! `EISDIR`), symlinks (chmod/xattr would follow the link), or special
-//! nodes (opening a real FIFO for write-only blocks until a reader
-//! connects, with none here to provide one). Ownership (uid/gid) and
+//! What permission bits an entry has, and how xattrs/ACLs are written, comes
+//! from [`crate::utils::restore_metadata`], shared with `client-rs`'s
+//! `create_file_from_manifest`. For regular files, xattrs/ACLs are attempted
+//! best-effort (warned, not fatal, on failure) — not for directories (an
+//! xattr needs a descriptor open for writing, which fails with `EISDIR`),
+//! symlinks, or special nodes (opening a real FIFO for write-only blocks
+//! until a reader connects, with none here to provide one). Ownership (uid/gid) and
 //! timestamps are restored by neither side and remain out of scope.
 //! `dir`-mode archives are for disaster-recovery-by-hand off a USB/NAS
 //! mount, not necessarily a bit-for-bit production restore, so a
@@ -18,30 +15,41 @@
 //! actual content. Unix sockets are skipped entirely (`mknod` doesn't
 //! support `S_IFSOCK` on Linux, and a socket has no meaningful on-disk
 //! content to recreate anyway).
+//!
+//! Every access goes through a [`ConfinedDir`]: the entries come from an
+//! agent, and no link found in the destination may be followed.
 
+use std::fs::File;
+use std::io::ErrorKind;
 use std::path::Path;
 
 use eyre::Result;
 use tracing::{debug, warn};
 
+use super::confined_dir::ConfinedDir;
 use crate::utils::path::vec_to_path;
-use crate::utils::restore_metadata;
+use crate::utils::restore_metadata::{acl, permission_bits, xattr};
 use crate::{FileManifest, FileManifestType, SourceOs};
 
-/// Materializes one manifest entry at `path` (already rewritten to point
-/// inside the destination tree — see `dir_sync`), creating parent
+/// Materializes one manifest entry at `path` in `root`, creating parent
 /// directories as needed and streaming regular-file content from the pool.
+/// Whatever is already there under another type is replaced, with its content
+/// for a directory — except by a directory, which must be done before its
+/// children are written (see `dir_sync`).
+///
+/// Blocks on the filesystem: run it on a blocking thread.
 ///
 /// # Errors
 /// Returns an error if the filesystem entry cannot be created or written.
-pub async fn materialize_entry(entry: &FileManifest, path: &Path, pool_path: &Path) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        tokio::fs::create_dir_all(parent).await?;
-    }
-
+pub async fn materialize_entry(
+    entry: &FileManifest,
+    root: &ConfinedDir,
+    path: &Path,
+    pool_path: &Path,
+) -> Result<()> {
     match entry.file_mode() {
         FileManifestType::Directory => {
-            tokio::fs::create_dir_all(path).await?;
+            root.create_dir_all(path)?;
             // Permissions are deliberately NOT applied here: some captured
             // source directories carry owner-only modes with no execute bit
             // (e.g. `iscsi` node directories at 0o600), and chmod'ing a
@@ -49,12 +57,6 @@ pub async fn materialize_entry(entry: &FileManifest, path: &Path, pool_path: &Pa
             // would lock ourselves out of it. The caller (`dir_sync`) defers
             // this to a bottom-up pass after the whole share is materialized
             // — see `set_directory_permissions`.
-            //
-            // Not attempting xattr/ACL restoration here either:
-            // `restore_xattr` opens the target with `OpenOptions::write(true)`
-            // (needed for FreeBSD's `extattr_set_fd`), which fails with
-            // `EISDIR` for a directory on Unix — every attempt would just
-            // warn, never succeed.
         }
         FileManifestType::Symlink => {
             if entry.symlink.is_empty() {
@@ -63,74 +65,46 @@ pub async fn materialize_entry(entry: &FileManifest, path: &Path, pool_path: &Pa
                 // as symlinks with no target. There is nothing meaningful to
                 // link to, so skip quietly rather than fail the whole sync.
                 debug!("Skipping symlink with empty target: {path:?}");
+                root.remove(path)?;
                 return Ok(());
             }
-            let target = vec_to_path(&entry.symlink);
-            // Remove a possibly-stale existing entry (file/symlink) before recreating.
-            let _ = tokio::fs::remove_file(path).await;
-            #[cfg(unix)]
-            tokio::fs::symlink(&target, path).await?;
-            // Matches `client-rs`'s `metadata::windows::create_symlink`:
-            // Windows distinguishes file vs. directory symlinks and
-            // `std::os::windows::fs` has no manifest-driven way to know
-            // which the target is, so this only creates file symlinks.
-            #[cfg(windows)]
-            std::os::windows::fs::symlink_file(&target, path)?;
-            // Not calling set_permissions here: chmod follows symlinks, so it
-            // would silently affect the link's target (or fail on a
-            // dangling one) rather than the link itself.
+            root.create_symlink(path, &vec_to_path(&entry.symlink))?;
         }
         FileManifestType::RegularFile | FileManifestType::Unknown => {
-            // Content is written to a temp sibling first, then atomically renamed onto
+            // Content is written to a temp sibling first, then renamed onto
             // `path` — renaming only needs write access to the parent directory, not to
             // `path` itself, so this sidesteps EACCES on a destination stuck at a
             // restrictive mode (e.g. git's real 0o444 loose objects) entirely, and — unlike
             // opening `path` directly with `truncate` — never risks leaving a partially
             // written, truncated file in `path`'s place if the copy fails partway.
-            let temp_path = temp_sibling_path(path);
-            let mut temp_file = tokio::fs::File::create(&temp_path).await?;
+            let pending = root.create_file(path)?;
+            let mut writer = tokio::fs::File::from_std(pending.file()?);
 
             let reader = entry.open_from_pool(pool_path);
             tokio::pin!(reader);
-            let copy_result = tokio::io::copy(&mut reader, &mut temp_file).await;
-            drop(temp_file);
+            tokio::io::copy(&mut reader, &mut writer).await?;
+            tokio::io::AsyncWriteExt::flush(&mut writer).await?;
+            drop(writer);
 
-            if let Err(err) = copy_result {
-                let _ = tokio::fs::remove_file(&temp_path).await;
-                return Err(err.into());
-            }
-
-            tokio::fs::rename(&temp_path, path).await?;
-
-            set_permissions(path, entry).await;
-            restore_xattr_and_acl(path, entry).await;
+            // On the open file, before it can be reached under its final name.
+            restore_file_metadata(&pending.file()?, path, entry);
+            pending.persist()?;
         }
         FileManifestType::Fifo
         | FileManifestType::BlockDevice
         | FileManifestType::CharacterDevice => {
-            // Remove a possibly-stale existing entry before recreating, same
-            // as the `Symlink` arm above — `mknod` fails with `EEXIST`
-            // otherwise on a re-sync (including when a directory sits at
-            // `path`, which `remove_file` above can't clear).
-            let _ = tokio::fs::remove_file(path).await;
+            root.remove(path)?;
             // Unlike every other arm, a failure here is not propagated with
             // `?`: `mknod` for a block/char device needs `CAP_MKNOD`, which
-            // an unprivileged worker won't have, and per `dir_sync.rs`'s own
-            // doc comment on this call site, a propagated error here aborts
-            // the *entire* share sync. A missing device node must degrade
-            // the same way `tar_writer`'s equivalent case does — skip this
-            // one entry, keep going — not take down an otherwise-successful
-            // disaster-recovery copy over one `/dev` entry.
-            if let Err(err) = create_special_node(path, entry).await {
+            // an unprivileged worker won't have. A missing device node must
+            // degrade the same way `tar_writer`'s equivalent case does — skip
+            // this one entry, keep going — not be reported as a failure of an
+            // otherwise-successful disaster-recovery copy at every run.
+            if let Err(err) = root.create_node(path, entry) {
                 warn!("Skipping special node {path:?}: {err}");
                 return Ok(());
             }
-            set_permissions(path, entry).await;
-            // Not restoring xattr/ACL here: `restore_xattr` opens the node
-            // for writing, and opening a real FIFO for write-only blocks
-            // until a reader connects — there is none here, so this would
-            // hang the whole sync rather than just skip one entry's
-            // metadata.
+            set_permissions(entry, root, path)?;
         }
         FileManifestType::Socket => {
             // `mknod(2)` doesn't support `S_IFSOCK` on Linux (returns
@@ -138,141 +112,63 @@ pub async fn materialize_entry(entry: &FileManifest, path: &Path, pool_path: &Pa
             // recreate here anyway — skipped, same choice as `tar_writer`'s
             // archive path.
             debug!("Skipping socket (cannot be recreated via mknod): {path:?}");
+            root.remove(path)?;
         }
     }
 
     Ok(())
 }
 
-/// Recreates a block/character device, FIFO, or socket node at `path` via
-/// [`restore_metadata::mknode`] — the same function `client-rs`'s real
-/// restore path uses, so both agree on using `entry.stats.rdev` (the node's
-/// own major/minor) rather than `stats.dev` (the containing filesystem's
-/// device, a different field an earlier duplicate of this logic in
-/// `client-rs` used by mistake).
-///
-/// # Errors
-/// Returns an error if `mknod` fails (permissions, an unsupported entry
-/// type, `CAP_MKNOD` missing for a block/char device, etc), or if this
-/// platform has no `mknod` at all (see below).
-async fn create_special_node(path: &Path, entry: &FileManifest) -> Result<()> {
-    // `restore_metadata::mknode` no-ops (`Ok(())`) on non-Unix, matching
-    // `client-rs`'s pre-existing restore behavior there. That's fine for
-    // client-rs, which never restores device/FIFO entries onto a Windows
-    // target. Here the caller (this function's `Err` arm above) treats a
-    // failure as "skip this one entry" but a *success* as "node applied" —
-    // feeding the no-op stub's `Ok(())` through unchanged would make the
-    // caller believe a node was created when nothing happened on disk, the
-    // exact silent-loss shape this refactor was meant to close elsewhere.
-    #[cfg(not(unix))]
-    {
-        let _ = (path, entry);
-        return Err(eyre::eyre!(
-            "special device nodes are not supported on this platform"
-        ));
+/// Applies the permission bits, the extended attributes and the ACLs of
+/// `entry` to the open file that will become `path`. A failure only ever
+/// warns: per the PR #107 review, it's fine for `dir`-mode archiving to end
+/// up with degraded metadata fidelity, but it must still *try*, and it must
+/// never abort materializing the entry's actual content over metadata that
+/// couldn't be applied (e.g. the destination filesystem not supporting xattrs
+/// at all).
+fn restore_file_metadata(file: &File, path: &Path, entry: &FileManifest) {
+    // Before the permission bits, which may forbid writing an attribute.
+    if let Err(err) = xattr::restore_xattr_to_file(file, &entry.xattr) {
+        warn!("Failed to restore xattr on {path:?}: {err}");
     }
-
     #[cfg(unix)]
-    {
-        let path = path.to_path_buf();
-        let entry = entry.clone();
+    if let Some(mode) = permission_bits(entry.mode(), entry.source_os()) {
+        use std::os::unix::fs::PermissionsExt;
 
-        tokio::task::spawn_blocking(move || restore_metadata::mknode(&path, &entry)).await?
+        if let Err(err) = file.set_permissions(std::fs::Permissions::from_mode(mode)) {
+            warn!("Failed to set permissions on {path:?}: {err}");
+        }
+    }
+    if let Err(err) = acl::restore_acl_to_file(file, &entry.acl) {
+        warn!("Failed to restore acl on {path:?}: {err}");
     }
 }
 
-/// Removes the file/directory at `path` (recursively for directories).
-/// A missing path is not an error — the entry may already have been removed
-/// by a previous, partially-applied sync.
+/// Applies only the permission bits of `entry`, already archived at `path`
+/// with the right content. Those of a directory are left to
+/// [`set_directory_permissions`], and a link or a skipped socket has none.
 ///
 /// # Errors
-/// Returns an error if the entry exists but cannot be removed.
-pub async fn remove_entry(path: &Path) -> Result<()> {
-    let metadata = match tokio::fs::symlink_metadata(path).await {
-        Ok(metadata) => metadata,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(e.into()),
-    };
-
-    let removed = if metadata.is_dir() {
-        tokio::fs::remove_dir_all(path).await
-    } else {
-        tokio::fs::remove_file(path).await
-    };
-
-    match removed {
-        // Deleted by someone else since the lookup above: that is the wanted result, as
-        // long as it is `path` itself that is gone and not just something beneath it.
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !path_exists(path).await => Ok(()),
-        result => Ok(result?),
+/// Returns an error if the entry is not there. A filesystem that refuses to
+/// change the permissions only causes a warning.
+pub fn set_permissions(entry: &FileManifest, root: &ConfinedDir, path: &Path) -> Result<()> {
+    if matches!(
+        entry.file_mode(),
+        FileManifestType::Directory | FileManifestType::Symlink | FileManifestType::Socket
+    ) {
+        return Ok(());
     }
-}
-
-/// Whether something, a dangling symlink included, is present at `path`.
-async fn path_exists(path: &Path) -> bool {
-    !matches!(
-        tokio::fs::symlink_metadata(path).await,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound
-    )
-}
-
-/// A unique temp path in the same directory as `path`, for the temp-write-then-rename
-/// pattern used when materializing regular file content (see the `RegularFile` arm above).
-fn temp_sibling_path(path: &Path) -> std::path::PathBuf {
-    let filename = path.file_name().unwrap_or_default().to_string_lossy();
-    path.with_file_name(format!(".{filename}.{}.tmp", uuid::Uuid::new_v4()))
-}
-
-async fn set_permissions(path: &Path, entry: &FileManifest) {
-    set_mode(path, entry.mode(), entry.source_os()).await;
-}
-
-/// Attempts to restore `entry`'s extended attributes and ACLs onto `path`
-/// via [`restore_metadata::xattr`]/[`restore_metadata::acl`] — the same
-/// functions `client-rs`'s real restore path uses. Unlike a missing pool
-/// chunk or a failed `mknod`, a failure here only ever warns: per the PR
-/// #107 review, it's fine for `dir`-mode archiving to end up with degraded
-/// xattr/ACL fidelity, but it must still *try*, and it must never abort
-/// materializing the entry's actual content/type over metadata that
-/// couldn't be applied (e.g. the destination filesystem not supporting
-/// xattrs at all).
-async fn restore_xattr_and_acl(path: &Path, entry: &FileManifest) {
-    let owned_path = path.to_path_buf();
-    let xattr = entry.xattr.clone();
-    let acl = entry.acl.clone();
-
-    let result = tokio::task::spawn_blocking(move || {
-        if let Err(err) = restore_metadata::xattr::restore_xattr(&owned_path, &xattr) {
-            warn!("Failed to restore xattr on {owned_path:?}: {err}");
+    let Some(mode) = permission_bits(entry.mode(), entry.source_os()) else {
+        return Ok(());
+    };
+    match root.set_mode(path, mode) {
+        // A device that could not be created is not there either.
+        Err(err) if err.kind() == ErrorKind::NotFound && entry.is_regular_file() => Err(err.into()),
+        Err(err) => {
+            warn!("Failed to set permissions on {path:?}: {err}");
+            Ok(())
         }
-        if let Err(err) = restore_metadata::acl::restore_acl(&owned_path, &acl) {
-            warn!("Failed to restore acl on {owned_path:?}: {err}");
-        }
-    })
-    .await;
-
-    if let Err(err) = result {
-        warn!("Restoring xattr/acl on {path:?} panicked: {err}");
-    }
-}
-
-/// Applies `mode`'s permission bits (masked to 0o777) to `path`, via
-/// [`restore_metadata::restore_permissions`] — the same function
-/// `client-rs`'s real restore path uses.
-///
-/// Used by [`materialize_entry`] for files/symlinks right after creation,
-/// and by `dir_sync` for directories in a deferred, bottom-up pass — see
-/// [`set_directory_permissions`].
-async fn set_mode(path: &Path, mode: u32, source_os: SourceOs) {
-    let owned_path = path.to_path_buf();
-    let result = tokio::task::spawn_blocking(move || {
-        restore_metadata::restore_permissions(&owned_path, mode, source_os)
-    })
-    .await;
-    match result {
-        Ok(Ok(())) => {}
-        Ok(Err(e)) => warn!("Failed to set permissions on {path:?}: {e}"),
-        Err(e) => warn!("Setting permissions on {path:?} panicked: {e}"),
+        Ok(()) => Ok(()),
     }
 }
 
@@ -287,15 +183,24 @@ async fn set_mode(path: &Path, mode: u32, source_os: SourceOs) {
 /// happens to omit the owner's execute bit (some real-world directories do,
 /// e.g. iscsi node configs) must never lock the archive's own owner out of
 /// their own copy. Still subject to the same source/target OS gating as
-/// [`set_permissions`] — see [`restore_metadata::restore_permissions`].
-pub async fn set_directory_permissions(path: &Path, mode: u32, source_os: SourceOs) {
-    set_mode(path, mode | 0o700, source_os).await;
+/// [`set_permissions`] — see [`permission_bits`].
+pub fn set_directory_permissions(root: &ConfinedDir, path: &Path, mode: u32, source_os: SourceOs) {
+    if let Some(mode) = permission_bits(mode, source_os) {
+        if let Err(err) = root.set_mode(path, mode | 0o700) {
+            warn!("Failed to set permissions on {path:?}: {err}");
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::FileManifestStat;
+
+    /// The archive root in `tmp`, which the entries below are written in.
+    fn root(tmp: &tempfile::TempDir) -> ConfinedDir {
+        ConfinedDir::create(tmp.path(), "archive").unwrap()
+    }
 
     fn fifo_entry() -> FileManifest {
         FileManifest {
@@ -329,12 +234,18 @@ mod tests {
         use std::os::unix::fs::FileTypeExt;
 
         let tmp = tempfile::tempdir().unwrap();
-        let path = tmp.path().join("fifo");
+        let root = root(&tmp);
+        let path = tmp.path().join("archive/fifo");
         let pool_path = tmp.path().join("pool");
 
-        materialize_entry(&fifo_entry(), &path, &pool_path)
-            .await
-            .unwrap();
+        materialize_entry(
+            &fifo_entry(),
+            &root,
+            Path::new(path.file_name().unwrap()),
+            &pool_path,
+        )
+        .await
+        .unwrap();
 
         let metadata = tokio::fs::symlink_metadata(&path).await.unwrap();
         assert!(metadata.file_type().is_fifo());
@@ -348,7 +259,8 @@ mod tests {
     #[tokio::test]
     async fn materialize_never_fails_for_a_block_device_regardless_of_privilege() {
         let tmp = tempfile::tempdir().unwrap();
-        let path = tmp.path().join("block");
+        let root = root(&tmp);
+        let path = tmp.path().join("archive/block");
         let pool_path = tmp.path().join("pool");
 
         let entry = FileManifest {
@@ -362,7 +274,13 @@ mod tests {
             ..Default::default()
         };
 
-        let result = materialize_entry(&entry, &path, &pool_path).await;
+        let result = materialize_entry(
+            &entry,
+            &root,
+            Path::new(path.file_name().unwrap()),
+            &pool_path,
+        )
+        .await;
         assert!(
             result.is_ok(),
             "a permission-denied mknod must be skipped, not abort the sync: {result:?}"
@@ -375,12 +293,18 @@ mod tests {
     #[tokio::test]
     async fn materialize_skips_socket_without_creating_anything() {
         let tmp = tempfile::tempdir().unwrap();
-        let path = tmp.path().join("socket");
+        let root = root(&tmp);
+        let path = tmp.path().join("archive/socket");
         let pool_path = tmp.path().join("pool");
 
-        materialize_entry(&socket_entry(), &path, &pool_path)
-            .await
-            .unwrap();
+        materialize_entry(
+            &socket_entry(),
+            &root,
+            Path::new(path.file_name().unwrap()),
+            &pool_path,
+        )
+        .await
+        .unwrap();
 
         assert!(
             tokio::fs::symlink_metadata(&path).await.is_err(),
@@ -407,59 +331,6 @@ mod tests {
         std::fs::metadata(path).unwrap().permissions().mode() & 0o777
     }
 
-    #[tokio::test]
-    async fn removing_an_absent_path_succeeds() {
-        let tmp = tempfile::tempdir().unwrap();
-        remove_entry(&tmp.path().join("absent")).await.unwrap();
-    }
-
-    /// Two removers of the same path both see it present, then only one of
-    /// them actually deletes it: the wanted result is reached for both.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn removing_a_path_deleted_meanwhile_succeeds() {
-        let tmp = tempfile::tempdir().unwrap();
-        for i in 0..500 {
-            let file = tmp.path().join(format!("file-{i}"));
-            let dir = tmp.path().join(format!("dir-{i}"));
-            std::fs::write(&file, b"x").unwrap();
-            std::fs::create_dir(&dir).unwrap();
-            for path in [file, dir] {
-                let removals = (0..4).map(|_| {
-                    let path = path.clone();
-                    tokio::spawn(async move { remove_entry(&path).await })
-                });
-                for removal in futures::future::join_all(removals).await {
-                    removal.unwrap().unwrap();
-                }
-                assert!(!path.exists());
-            }
-        }
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn a_removal_refused_by_the_filesystem_is_an_error() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let tmp = tempfile::tempdir().unwrap();
-        let parent = tmp.path().join("read-only");
-        std::fs::create_dir(&parent).unwrap();
-        let path = parent.join("file");
-        std::fs::write(&path, b"x").unwrap();
-        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o555)).unwrap();
-
-        // Permissions do not bind root: nothing to observe in that case.
-        let privileged = std::fs::write(parent.join("probe"), b"").is_ok();
-        let result = remove_entry(&path).await;
-        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o755)).unwrap();
-
-        if !privileged {
-            let error = result.unwrap_err();
-            assert!(error.to_string().contains("Permission denied"), "{error}");
-            assert!(path.exists());
-        }
-    }
-
     /// Prevents the regression from ever occurring: a Windows-sourced
     /// entry's `mode` is a raw `FILE_ATTRIBUTE_*` bitmask (here
     /// `FILE_ATTRIBUTE_ARCHIVE = 32`, masking to `0o040` — no owner bits at
@@ -475,11 +346,19 @@ mod tests {
     #[tokio::test]
     async fn windows_sourced_mode_is_not_applied_on_unix_target() {
         let tmp = tempfile::tempdir().unwrap();
-        let path = tmp.path().join("regular");
+        let root = root(&tmp);
+        let path = tmp.path().join("archive/regular");
         let pool_path = tmp.path().join("pool");
 
         let entry = regular_file_entry(32, SourceOs::Windows);
-        materialize_entry(&entry, &path, &pool_path).await.unwrap();
+        materialize_entry(
+            &entry,
+            &root,
+            Path::new(path.file_name().unwrap()),
+            &pool_path,
+        )
+        .await
+        .unwrap();
 
         let mode = unix_mode_bits(&path);
         assert_ne!(
@@ -495,9 +374,14 @@ mod tests {
         // Re-materializing (simulating a re-sync after the source changed)
         // must still succeed, since this file was never corrupted to begin
         // with under the fixed code.
-        materialize_entry(&entry, &path, &pool_path)
-            .await
-            .expect("re-materializing an existing file must not fail with Permission denied");
+        materialize_entry(
+            &entry,
+            &root,
+            Path::new(path.file_name().unwrap()),
+            &pool_path,
+        )
+        .await
+        .expect("re-materializing an existing file must not fail with Permission denied");
     }
 
     /// A destination already stuck at a restrictive mode — whether garbage
@@ -524,7 +408,8 @@ mod tests {
         }
 
         let tmp = tempfile::tempdir().unwrap();
-        let path = tmp.path().join("regular");
+        let root = root(&tmp);
+        let path = tmp.path().join("archive/regular");
         let pool_path = tmp.path().join("pool");
 
         // Simulate a file left behind by a pre-fix run: content exists, but
@@ -534,9 +419,14 @@ mod tests {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o040)).unwrap();
 
         let entry = regular_file_entry(32, SourceOs::Windows);
-        materialize_entry(&entry, &path, &pool_path)
-            .await
-            .expect("a restrictive existing mode must not block re-materializing");
+        materialize_entry(
+            &entry,
+            &root,
+            Path::new(path.file_name().unwrap()),
+            &pool_path,
+        )
+        .await
+        .expect("a restrictive existing mode must not block re-materializing");
 
         assert_eq!(
             std::fs::read(&path).unwrap(),
@@ -563,16 +453,22 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
 
         let tmp = tempfile::tempdir().unwrap();
-        let path = tmp.path().join("regular");
+        let root = root(&tmp);
+        let path = tmp.path().join("archive/regular");
         let pool_path = tmp.path().join("pool");
 
         std::fs::write(&path, b"old git object content").unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
 
         let entry = regular_file_entry(0o444, SourceOs::Unix);
-        materialize_entry(&entry, &path, &pool_path)
-            .await
-            .expect("a legitimate real-Unix restrictive mode must not block re-materializing");
+        materialize_entry(
+            &entry,
+            &root,
+            Path::new(path.file_name().unwrap()),
+            &pool_path,
+        )
+        .await
+        .expect("a legitimate real-Unix restrictive mode must not block re-materializing");
 
         assert_eq!(std::fs::read(&path).unwrap(), b"");
         // source_os is Unix, so restore_permissions re-applies the real
@@ -587,7 +483,8 @@ mod tests {
     #[tokio::test]
     async fn failed_copy_does_not_touch_existing_destination_content() {
         let tmp = tempfile::tempdir().unwrap();
-        let path = tmp.path().join("regular");
+        let root = root(&tmp);
+        let path = tmp.path().join("archive/regular");
         let pool_path = tmp.path().join("pool");
 
         std::fs::write(&path, b"original content must survive").unwrap();
@@ -598,8 +495,17 @@ mod tests {
         // partway through the copy.
         entry.chunks = vec![vec![0xAB; 32]];
 
-        let result = materialize_entry(&entry, &path, &pool_path).await;
-        assert!(result.is_err(), "a missing pool chunk must surface as an error");
+        let result = materialize_entry(
+            &entry,
+            &root,
+            Path::new(path.file_name().unwrap()),
+            &pool_path,
+        )
+        .await;
+        assert!(
+            result.is_err(),
+            "a missing pool chunk must surface as an error"
+        );
 
         assert_eq!(
             std::fs::read(&path).unwrap(),
@@ -607,7 +513,7 @@ mod tests {
             "a failed copy must not truncate or otherwise modify the existing destination file"
         );
 
-        let leftover_temp_files: Vec<_> = std::fs::read_dir(tmp.path())
+        let leftover_temp_files: Vec<_> = std::fs::read_dir(tmp.path().join("archive"))
             .unwrap()
             .filter_map(std::result::Result::ok)
             .filter(|e| e.file_name().to_string_lossy().contains(".tmp"))
@@ -624,11 +530,19 @@ mod tests {
     #[tokio::test]
     async fn unix_sourced_mode_is_still_applied_on_unix_target() {
         let tmp = tempfile::tempdir().unwrap();
-        let path = tmp.path().join("regular");
+        let root = root(&tmp);
+        let path = tmp.path().join("archive/regular");
         let pool_path = tmp.path().join("pool");
 
         let entry = regular_file_entry(0o600, SourceOs::Unix);
-        materialize_entry(&entry, &path, &pool_path).await.unwrap();
+        materialize_entry(
+            &entry,
+            &root,
+            Path::new(path.file_name().unwrap()),
+            &pool_path,
+        )
+        .await
+        .unwrap();
 
         assert_eq!(unix_mode_bits(&path), 0o600);
     }
@@ -639,11 +553,12 @@ mod tests {
     #[tokio::test]
     async fn windows_sourced_directory_permission_is_not_applied_on_unix_target() {
         let tmp = tempfile::tempdir().unwrap();
-        let path = tmp.path().join("dir");
+        let root = root(&tmp);
+        let path = tmp.path().join("archive/dir");
         std::fs::create_dir_all(&path).unwrap();
         let before = unix_mode_bits(&path);
 
-        set_directory_permissions(&path, 32, SourceOs::Windows).await;
+        set_directory_permissions(&root, Path::new("dir"), 32, SourceOs::Windows);
 
         assert_eq!(
             unix_mode_bits(&path),

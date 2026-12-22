@@ -6,27 +6,34 @@
 //! (`<dest>/<hostname>/<mangled_share>.manifest`) recording the state that
 //! was last successfully synced there. On each run, that snapshot is diffed
 //! against the backup's current share manifest (via
-//! [`crate::manifest::generate_compare_stream_from_manifests`]) and only the
+//! [`crate::manifest::generate_compare_stream_from_manifests`]'s engine) and only the
 //! resulting `Add`/`Modify`/`Remove` entries are applied — no full re-copy.
+//!
+//! The directories and the links of the backup are also compared with the
+//! disk (see [`super::mirror_plan`]), and written again where they differ.
+//! Every access to the destination goes through a [`ConfinedDir`]: the
+//! content of a manifest cannot make a run touch anything out of
+//! `<dest>/<hostname>`.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
-use eyre::Result;
-#[cfg(test)]
-use futures::stream;
-use futures::{future, pin_mut, Stream, StreamExt};
+use eyre::{Result, WrapErr};
+use futures::{future, pin_mut, stream, Stream, StreamExt};
 use tokio::sync::mpsc;
+use tokio::task::{spawn_blocking, JoinHandle};
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn, Instrument};
 
 use super::archive_reader_worker_count;
+use super::confined_dir::{ConfinedDir, OnDisk};
 use super::fs_materialize;
+use super::mirror_plan::MirrorPlan;
 use super::tar_writer::ArchiveProgressCounters;
 use crate::config::{Backup, Backups, DEFAULT_CHANNEL_BUFFER_SIZE};
-use crate::manifest::{generate_compare_stream_from_manifests, Manifest};
+use crate::manifest::{compare_index_with_manifest, IndexManifest, Manifest, ManifestChange};
 use crate::proto::save_file;
 use crate::utils::compression::CompressionFormat;
 use crate::utils::path::mangle;
@@ -39,11 +46,11 @@ pub struct DirSyncOutput {
     pub added: usize,
     pub modified: usize,
     pub removed: usize,
-    /// Entries that failed to materialize/remove and were `warn!`-logged —
-    /// when non-zero for a share, those specific entries are excluded from
-    /// that share's committed snapshot (see [`sync_host_dir_archive`]) so
-    /// the next run retries just them, instead of silently treating them as
-    /// done.
+    /// Entries that failed to materialize/remove, or that were refused
+    /// because of their path, and were `error!`-logged — when non-zero for a
+    /// share, those specific entries are excluded from that share's committed
+    /// snapshot (see [`sync_host_dir_archive`]) so the next run retries just
+    /// them, instead of silently treating them as done.
     pub skipped: usize,
     /// Whether the run stopped early because of a user cancel — some shares
     /// may not have been processed at all.
@@ -57,125 +64,256 @@ pub fn snapshot_manifest(dest_root: &Path, share: &str) -> Manifest {
     Manifest::new(&mangle(share), dest_root)
 }
 
+/// Loads the snapshot manifest of a share, empty before its first run.
+///
+/// The versions that did not check the paths may have let an entry of the
+/// share `/` take its place: reading a FIFO, for instance, would never end.
+async fn load_snapshot(
+    host_dir: Option<&ConfinedDir>,
+    snapshot: &Manifest,
+) -> Result<IndexManifest<FileManifest>> {
+    let mut index = IndexManifest::new();
+    let (Some(host_dir), Some(name)) = (host_dir, snapshot.manifest_path.file_name()) else {
+        return Ok(index);
+    };
+    if host_dir.inspect(Path::new(name))? != OnDisk::File {
+        return Ok(index);
+    }
+
+    let entries = snapshot.read_manifest_entries();
+    pin_mut!(entries);
+    while let Some(entry) = entries.next().await {
+        index.add(entry);
+    }
+    Ok(index)
+}
+
+/// Replaces the snapshot manifest of a share.
+async fn save_snapshot(
+    host_dir: &ConfinedDir,
+    snapshot: &Manifest,
+    entries: impl Stream<Item = FileManifest>,
+) -> Result<()> {
+    if let Some(name) = snapshot.manifest_path.file_name().map(Path::new) {
+        // The rename that ends `save_file` replaces anything but a directory.
+        if host_dir.inspect(name)? == OnDisk::Directory {
+            host_dir.remove(name)?;
+        }
+    }
+    save_file(
+        &snapshot.manifest_path,
+        entries,
+        true,
+        CompressionFormat::Zstd,
+    )
+    .await
+}
+
 /// One `Add`/`Modify` entry dispatched to a [`materialize_lane`] worker.
 struct MaterializeTask {
-    dest_path: PathBuf,
-    entry_type: EntryType,
-    manifest_entry: FileManifest,
+    /// Relative to the directory of the host.
+    path: PathBuf,
+    change: ManifestChange,
 }
+
+/// The permissions of a directory, applied once its content is complete.
+type DirPermission = (PathBuf, u32, SourceOs);
 
 /// Outcome of one `Add`/`Modify` entry, reported back to
 /// [`aggregate_materialize_results`] — including a skip (failed,
-/// `warn!`-logged entry) with the manifest path it targeted: the caller
+/// `error!`-logged entry) with the manifest path it targeted: the caller
 /// needs that path to exclude it from the new snapshot, so the rest of the
 /// share's successfully-applied entries can still be committed (see
 /// [`sync_host_dir_archive`]'s snapshot-commit logic).
 enum MaterializeOutcome {
     Applied {
         entry_type: EntryType,
-        dir_permission: Option<(PathBuf, u32, SourceOs)>,
+        dir_permission: Option<DirPermission>,
     },
     Skipped {
         path: PathBuf,
     },
 }
 
-/// Drains `diff_stream`, round-robining `Add`/`Modify` entries across
-/// `dispatch_txs` (one channel per [`materialize_lane`] worker) and applying
-/// `Remove` entries immediately, inline, on this task. Returns
-/// `(removed, remove_failed)`.
-///
-/// Order between `Add`/`Modify` entries never matters (each targets a
-/// distinct path — the diff generator never emits two of them for the same
-/// path in one run), so plain round-robin is enough, no path-based routing
-/// needed.
-///
-/// `Remove` entries are handled here rather than fanned out to a lane too —
-/// not just because they're cheap (no pool reads/decompression, nothing to
-/// parallelize) but because it's what keeps this safe with no extra
-/// coordination: a path that appears as `Remove` in a given diff run can
-/// never also be the target of an `Add`/`Modify` in that *same* run — if
-/// anything were still present under it in the target manifest, that
-/// subtree wouldn't be "removed" at all, it just wouldn't appear in the
-/// diff. So `Remove`'s `fs_materialize::remove_entry` (which recurses via
-/// `remove_dir_all` for a directory) never races a lane materializing
-/// something the diff still considers live. That argument only holds if
-/// removes are applied on a single task rather than also fanned out — this
-/// function is that single task.
-///
-/// Stops picking up new entries as soon as `cancel_token` fires — already
-/// dispatched `Add`/`Modify` tasks still drain through their lanes (see
-/// [`materialize_lane`]), but nothing new starts.
-///
-/// Returns `(removed, remove_failed_paths)`: a failed removal leaves the
-/// path still physically present at the destination, so its old snapshot
-/// entry must survive into the new snapshot (see
-/// [`sync_host_dir_archive`]) — otherwise the next run's diff would never
-/// see it needs removing again.
-async fn dispatch_entries(
-    diff_stream: impl Stream<Item = FileManifestJournalEntry>,
-    share_root: PathBuf,
-    dispatch_txs: Vec<mpsc::Sender<MaterializeTask>>,
+/// What a share's run did, whoever did it.
+#[derive(Default)]
+struct ShareTotals {
+    added: usize,
+    modified: usize,
+    removed: usize,
+    skipped: usize,
+    /// Manifest paths of the `Add`/`Modify` that are not on the disk.
+    failed_paths: HashSet<PathBuf>,
+    /// Entries whose `Remove` failed: they are still on the disk.
+    not_removed: Vec<FileManifest>,
+    dir_permissions: Vec<DirPermission>,
+}
+
+/// What every part of a share's run needs.
+#[derive(Clone)]
+struct ShareContext {
+    host_dir: Arc<ConfinedDir>,
+    pool_path: PathBuf,
     hostname: String,
     share: String,
+    progress: Option<Arc<ArchiveProgressCounters>>,
     cancel_token: CancellationToken,
-) -> (usize, Vec<PathBuf>) {
-    pin_mut!(diff_stream);
-    let mut next_worker = 0usize;
-    let mut removed = 0usize;
-    let mut remove_failed_paths = Vec::new();
+}
 
-    while let Some(journal_entry) = diff_stream.next().await {
-        if cancel_token.is_cancelled() {
-            break;
+/// The parallel [`materialize_lane`] workers of a share, fed round-robin.
+struct Lanes {
+    dispatch_txs: Vec<mpsc::Sender<MaterializeTask>>,
+    next: usize,
+    handles: Vec<JoinHandle<()>>,
+    totals: JoinHandle<ShareTotals>,
+}
+
+impl Lanes {
+    fn spawn(context: &ShareContext) -> Self {
+        let (results_tx, results_rx) = mpsc::channel(DEFAULT_CHANNEL_BUFFER_SIZE);
+
+        // Captured before crossing into `spawn_blocking`'s fresh OS thread,
+        // which does not inherit the current tracing span — `materialize_lane`
+        // instruments its own driving future with it so `JobLogLayer` still
+        // routes its `error!`/`warn!` calls to this job's log file.
+        let span = tracing::Span::current();
+
+        let mut dispatch_txs = Vec::new();
+        let mut handles = Vec::new();
+        for _ in 0..archive_reader_worker_count() {
+            let (dispatch_tx, dispatch_rx) = mpsc::channel(DEFAULT_CHANNEL_BUFFER_SIZE);
+            dispatch_txs.push(dispatch_tx);
+            let (context, results_tx, span) = (context.clone(), results_tx.clone(), span.clone());
+            handles.push(spawn_blocking(move || {
+                materialize_lane(dispatch_rx, &context, &results_tx, span);
+            }));
         }
+        drop(results_tx); // `results_rx` closes once every lane above finishes
 
-        let entry_type = journal_entry.entry_type();
-        let Some(manifest_entry) = journal_entry.manifest else {
-            continue;
-        };
-        let dest_path = share_root.join(manifest_entry.path());
-
-        match entry_type {
-            EntryType::Add | EntryType::Modify => {
-                let target = &dispatch_txs[next_worker % dispatch_txs.len()];
-                next_worker += 1;
-                let task = MaterializeTask {
-                    dest_path,
-                    entry_type,
-                    manifest_entry,
-                };
-                if target.send(task).await.is_err() {
-                    // That lane died (panicked) — its `JoinHandle` will
-                    // surface the panic once joined; nothing more to
-                    // usefully dispatch for this share.
-                    return (removed, remove_failed_paths);
-                }
-            }
-            EntryType::Remove => {
-                if let Err(err) = fs_materialize::remove_entry(&dest_path).await {
-                    error!(
-                        "Skipping removal of {dest_path:?} in dir archive for {hostname} \
-                         (share {share}): {err}"
-                    );
-                    remove_failed_paths.push(manifest_entry.path());
-                    continue;
-                }
-                removed += 1;
-            }
-            EntryType::SnapshotInfo => {}
+        Self {
+            dispatch_txs,
+            next: 0,
+            handles,
+            totals: tokio::spawn(aggregate_materialize_results(results_rx)),
         }
     }
 
-    (removed, remove_failed_paths)
+    /// Hands `task` to the next lane. Returns `false` if that lane died: its
+    /// panic surfaces in [`Self::finish`].
+    async fn dispatch(&mut self, task: MaterializeTask) -> bool {
+        let lane = self.next % self.dispatch_txs.len();
+        self.next += 1;
+        self.dispatch_txs[lane].send(task).await.is_ok()
+    }
+
+    /// Waits until everything dispatched has been processed.
+    async fn finish(self) -> Result<ShareTotals> {
+        drop(self.dispatch_txs);
+        for lane_joined in future::join_all(self.handles).await {
+            lane_joined?; // propagate a lane-thread panic
+        }
+        Ok(self.totals.await?)
+    }
 }
 
-/// One of the N parallel materialize lane workers spawned by
-/// [`sync_host_dir_archive`]. Pulls `Add`/`Modify` tasks from its own
-/// dispatch channel and materializes each one via
-/// [`fs_materialize::materialize_entry`] — the same pool-chunk decompression
-/// bottleneck `tar_writer`'s reader workers parallelize, reused here via the
-/// same `FileManifest::open_from_pool` path.
+/// Applies `changes`: the `Add`/`Modify` entries fan out across the
+/// [`Lanes`] (pool reads + decompression, the actual bottleneck), the
+/// `Remove` entries are applied here, one by one, once all the lanes are done.
+///
+/// No order is needed between the `Add`/`Modify`: each targets a distinct
+/// path, and none is the parent of another. The directories that something
+/// else was in the way of have already been put in place (see
+/// [`sync_share`]), the missing ones are created by whichever lane comes
+/// first, and the entries below anything else than a directory are refused.
+///
+/// Waiting for the lanes before the first `Remove` costs nothing, since
+/// [`compare_index_with_manifest`] streams all of them last. It is needed: a
+/// directory that becomes a link is removed with its content by a lane, while
+/// the diff also has a `Remove` for each of its former children. These then
+/// find nothing left to remove, and never go through the new link.
+///
+/// Stops picking up new entries as soon as the cancel token fires — already
+/// dispatched tasks still drain through their lanes (see
+/// [`materialize_lane`]), but nothing new starts.
+async fn apply_changes(
+    changes: impl Stream<Item = ManifestChange>,
+    plan: &MirrorPlan,
+    context: &ShareContext,
+) -> Result<ShareTotals> {
+    let ShareContext {
+        hostname, share, ..
+    } = context;
+    let mut lanes = Lanes::spawn(context);
+    let mut refused = Vec::new();
+
+    pin_mut!(changes);
+    let mut first_removal = None;
+    while let Some(change) = changes.next().await {
+        if context.cancel_token.is_cancelled() {
+            break;
+        }
+        if change.entry_type == EntryType::Remove {
+            first_removal = Some(change);
+            break;
+        }
+        match plan.check(&change.manifest) {
+            Ok(path) => {
+                if !lanes.dispatch(MaterializeTask { path, change }).await {
+                    break;
+                }
+            }
+            Err(err) => {
+                let path = change.manifest.path();
+                error!("Skipping {path:?} in dir archive for {hostname} (share {share}): {err}");
+                refused.push(path);
+            }
+        }
+    }
+
+    let mut totals = lanes.finish().await?;
+    totals.skipped += refused.len();
+    totals.failed_paths.extend(refused);
+
+    let mut next = first_removal;
+    while let Some(ManifestChange { manifest, .. }) = next {
+        if context.cancel_token.is_cancelled() {
+            break;
+        }
+        let (result, forgotten) = match plan.check_removal(&manifest) {
+            Ok(None) => (Ok(()), false),
+            Ok(Some(path)) => {
+                let host_dir = context.host_dir.clone();
+                let removed = spawn_blocking(move || host_dir.remove(&path)).await?;
+                (removed.map_err(Into::into), false)
+            }
+            // It was archived elsewhere, if at all: nothing to retry.
+            Err(refusal) => (Err(refusal), true),
+        };
+        match result {
+            Ok(()) => totals.removed += 1,
+            Err(err) => {
+                error!(
+                    "Skipping removal of {:?} in dir archive for {hostname} (share {share}): {err}",
+                    manifest.path()
+                );
+                totals.skipped += 1;
+                if !forgotten {
+                    totals.not_removed.push(manifest);
+                }
+            }
+        }
+        next = changes.next().await;
+    }
+
+    Ok(totals)
+}
+
+/// One of the N parallel materialize lane workers spawned by [`Lanes`].
+/// Pulls `Add`/`Modify` tasks from its own dispatch channel and materializes
+/// each one via [`fs_materialize::materialize_entry`] — the same pool-chunk
+/// decompression bottleneck `tar_writer`'s reader workers parallelize, reused
+/// here via the same `FileManifest::open_from_pool` path. A change of
+/// permissions alone does not touch the content.
 ///
 /// Runs on its own blocking-pool thread, driven by `Handle::block_on`, for
 /// the same reason `tar_writer::run_reader_worker` does: decompression is
@@ -189,70 +327,22 @@ async fn dispatch_entries(
 /// consistent with a real failure, so the caller's snapshot-commit gating
 /// (see [`sync_host_dir_archive`]) treats a cancelled run exactly like a
 /// partially-failed one.
-// `span` (the last param) exists solely to propagate the caller's tracing
-// span across the `spawn_blocking` thread boundary — splitting the other
-// params into a struct just to dodge the default 7-arg lint would obscure
-// this internal worker's already-simple call site for no real benefit.
-#[allow(clippy::too_many_arguments)]
 fn materialize_lane(
     mut dispatch_rx: mpsc::Receiver<MaterializeTask>,
-    pool_path: PathBuf,
-    hostname: String,
-    share: String,
-    results_tx: mpsc::Sender<MaterializeOutcome>,
-    progress: Option<Arc<ArchiveProgressCounters>>,
-    cancel_token: CancellationToken,
+    context: &ShareContext,
+    results_tx: &mpsc::Sender<MaterializeOutcome>,
     span: tracing::Span,
 ) {
     let handle = tokio::runtime::Handle::current();
     handle.block_on(
         async move {
-            while let Some(task) = dispatch_rx.recv().await {
-                let MaterializeTask {
-                    dest_path,
-                    entry_type,
-                    manifest_entry,
-                } = task;
-
-                if cancel_token.is_cancelled() {
-                    let outcome = MaterializeOutcome::Skipped {
-                        path: manifest_entry.path(),
-                    };
-                    if results_tx.send(outcome).await.is_err() {
-                        return;
+            while let Some(MaterializeTask { path, change }) = dispatch_rx.recv().await {
+                let outcome = if context.cancel_token.is_cancelled() {
+                    MaterializeOutcome::Skipped {
+                        path: change.manifest.path(),
                     }
-                    continue;
-                }
-
-                if let Err(err) =
-                    fs_materialize::materialize_entry(&manifest_entry, &dest_path, &pool_path).await
-                {
-                    error!(
-                        "Skipping {dest_path:?} in dir archive for {hostname} \
-                         (share {share}): {err}"
-                    );
-                    let outcome = MaterializeOutcome::Skipped {
-                        path: manifest_entry.path(),
-                    };
-                    if results_tx.send(outcome).await.is_err() {
-                        return; // coordinator gone — nothing more to usefully report
-                    }
-                    continue;
-                }
-
-                let dir_permission = (manifest_entry.file_mode() == FileManifestType::Directory)
-                    .then(|| (dest_path, manifest_entry.mode(), manifest_entry.source_os()));
-
-                if let Some(progress) = &progress {
-                    progress
-                        .bytes
-                        .fetch_add(manifest_entry.size(), Ordering::Relaxed);
-                    progress.files.fetch_add(1, Ordering::Relaxed);
-                }
-
-                let outcome = MaterializeOutcome::Applied {
-                    entry_type,
-                    dir_permission,
+                } else {
+                    materialize(context, path, &change).await
                 };
                 if results_tx.send(outcome).await.is_err() {
                     return; // coordinator gone — nothing more to usefully report
@@ -263,55 +353,71 @@ fn materialize_lane(
     );
 }
 
+async fn materialize(
+    context: &ShareContext,
+    path: PathBuf,
+    change: &ManifestChange,
+) -> MaterializeOutcome {
+    let entry = &change.manifest;
+    let result = if change.permissions_only {
+        fs_materialize::set_permissions(entry, &context.host_dir, &path)
+    } else {
+        fs_materialize::materialize_entry(entry, &context.host_dir, &path, &context.pool_path).await
+    };
+    if let Err(err) = result {
+        error!(
+            "Skipping {path:?} in dir archive for {} (share {}): {err}",
+            context.hostname, context.share
+        );
+        return MaterializeOutcome::Skipped { path: entry.path() };
+    }
+
+    if let Some(progress) = &context.progress {
+        progress
+            .bytes
+            .fetch_add(change.transfer_size(), Ordering::Relaxed);
+        progress.files.fetch_add(1, Ordering::Relaxed);
+    }
+    MaterializeOutcome::Applied {
+        entry_type: change.entry_type,
+        dir_permission: (entry.file_mode() == FileManifestType::Directory)
+            .then(|| (path, entry.mode(), entry.source_os())),
+    }
+}
+
 /// Drains `results_rx` (fed by every [`materialize_lane`] worker) into the
-/// `(added, modified, failed_paths, pending_dir_permissions)` quadruple
-/// `sync_host_dir_archive` folds into its running [`DirSyncOutput`] and uses
-/// to build the new snapshot (excluding `failed_paths` from it — see
-/// [`sync_host_dir_archive`]). Runs concurrently with the lanes (via
-/// `tokio::spawn`, not joined until after `dispatch_entries` returns) so the
-/// results channel never backs up and blocks a lane mid-materialize.
+/// totals of the share. Runs concurrently with the lanes (via `tokio::spawn`)
+/// so the results channel never backs up and blocks a lane mid-materialize.
 async fn aggregate_materialize_results(
     mut results_rx: mpsc::Receiver<MaterializeOutcome>,
-) -> (
-    usize,
-    usize,
-    HashSet<PathBuf>,
-    Vec<(PathBuf, u32, SourceOs)>,
-) {
-    let mut added = 0usize;
-    let mut modified = 0usize;
-    let mut failed_paths = HashSet::new();
-    let mut pending_dir_permissions = Vec::new();
-
+) -> ShareTotals {
+    let mut totals = ShareTotals::default();
     while let Some(outcome) = results_rx.recv().await {
         match outcome {
             MaterializeOutcome::Applied {
                 entry_type,
                 dir_permission,
             } => {
-                match entry_type {
-                    EntryType::Add => added += 1,
-                    EntryType::Modify => modified += 1,
-                    EntryType::Remove | EntryType::SnapshotInfo => unreachable!(
-                        "dispatch_entries only ever sends Add/Modify tasks to a materialize lane"
-                    ),
+                if entry_type == EntryType::Add {
+                    totals.added += 1;
+                } else {
+                    totals.modified += 1;
                 }
-                if let Some(dir_permission) = dir_permission {
-                    pending_dir_permissions.push(dir_permission);
-                }
+                totals.dir_permissions.extend(dir_permission);
             }
             MaterializeOutcome::Skipped { path } => {
-                failed_paths.insert(path);
+                totals.skipped += 1;
+                totals.failed_paths.insert(path);
             }
         }
     }
-
-    (added, modified, failed_paths, pending_dir_permissions)
+    totals
 }
 
 /// Syncs every share of `hostname`'s `backup` into
 /// `<destination_dir>/<hostname>/<share>/...`, applying only the diff
-/// between each share's snapshot manifest and its current backup manifest.
+/// between each share's snapshot manifest and its current backup manifest,
+/// plus what the disk lacks (see [`super::mirror_plan`]).
 ///
 /// `progress`, if given, has its `bytes`/`files` counters bumped by each
 /// `Add`/`Modify` entry as it is materialized — the same
@@ -319,16 +425,17 @@ async fn aggregate_materialize_results(
 /// uses, so `workers.rs` can track both archive formats through one counter
 /// without a per-format special case.
 ///
-/// `cancel_token` is checked per-entry inside [`dispatch_entries`] and
+/// `cancel_token` is checked per-entry inside [`apply_changes`] and
 /// [`materialize_lane`], like `tar_writer::write_host_tar_archive` — a
 /// cancel stops the share currently syncing without waiting for the whole
 /// host, and no further share is started.
 ///
 /// # Errors
-/// Returns an error if a manifest cannot be read, or if applying a change to
-/// the destination filesystem fails. On error, the snapshot manifest for the
-/// share being processed is left untouched, so the next run re-diffs from
-/// the last known-good state rather than a half-applied one.
+/// Returns an error if a manifest cannot be read or written, or if
+/// `<destination_dir>/<hostname>` is not a directory (`destination_dir` itself
+/// may be a link). On error, the snapshot manifest for the
+/// share being processed does not claim anything that is not on the disk, so
+/// the next run re-diffs from a known-good state rather than a half-applied one.
 ///
 /// Without an `Err`, a share whose entries were all applied gets its
 /// snapshot fully replaced by `backup_manifest`. If some entries were
@@ -336,7 +443,7 @@ async fn aggregate_materialize_results(
 /// committed, minus exactly those entries (plus any failed `Remove`'s old
 /// entry, kept so it's retried too) — one stuck entry no longer freezes the
 /// rest of the share's progress. Only a cancelled run (see
-/// [`DirSyncOutput::cancelled`]) skips the commit entirely: `dispatch_entries`
+/// [`DirSyncOutput::cancelled`]) skips the commit entirely: [`apply_changes`]
 /// stops consuming the diff stream immediately on cancel, so entries further
 /// down it were never even looked at, and there's no way to tell which of
 /// `backup_manifest`'s entries those were.
@@ -351,6 +458,9 @@ pub async fn sync_host_dir_archive(
 ) -> Result<DirSyncOutput> {
     let dest_root = destination_dir.join(hostname);
     let share_paths = backups.get_backup_share_paths(hostname, backup.id).await;
+    let host_dir = ConfinedDir::create(destination_dir, hostname)
+        .wrap_err_with(|| format!("Cannot use {dest_root:?} as an archive directory"))?;
+    let host_dir = Arc::new(host_dir);
 
     let mut output = DirSyncOutput {
         destination: dest_root.clone(),
@@ -358,151 +468,24 @@ pub async fn sync_host_dir_archive(
     };
 
     for share in &share_paths {
-        if cancel_token.is_cancelled() {
-            output.cancelled = true;
-            break;
-        }
-
-        let share_root = dest_root.join(crate::utils::path::safe_share_prefix(share));
+        let context = ShareContext {
+            host_dir: host_dir.clone(),
+            pool_path: pool_path.to_path_buf(),
+            hostname: hostname.to_string(),
+            share: share.clone(),
+            progress: progress.clone(),
+            cancel_token: cancel_token.clone(),
+        };
         let backup_manifest = backups.get_manifest(hostname, backup.id, share);
         let snapshot = snapshot_manifest(&dest_root, share);
 
-        let diff_stream =
-            generate_compare_stream_from_manifests(snapshot.clone(), backup_manifest.clone());
-
-        // `Add`/`Modify` entries (pool reads + decompression, the actual
-        // bottleneck — see `materialize_lane`) fan out across N parallel
-        // lanes; `Remove` entries are applied inline by `dispatch_entries`
-        // itself. See `dispatch_entries`'s doc comment for why splitting the
-        // work this way (rather than partitioning everything, `Remove`
-        // included, across the same lanes) is what keeps this safe without
-        // any extra path-based coordination.
-        let worker_count = archive_reader_worker_count();
-        let (results_tx, results_rx) = mpsc::channel(DEFAULT_CHANNEL_BUFFER_SIZE);
-
-        // Captured before crossing into `spawn_blocking`'s fresh OS thread,
-        // which does not inherit the current tracing span — `materialize_lane`
-        // instruments its own driving future with it so `JobLogLayer` still
-        // routes its `error!`/`warn!` calls to this job's log file.
-        let span = tracing::Span::current();
-
-        let mut dispatch_txs = Vec::with_capacity(worker_count);
-        let mut lane_handles = Vec::with_capacity(worker_count);
-        for _ in 0..worker_count {
-            let (dispatch_tx, dispatch_rx) = mpsc::channel(DEFAULT_CHANNEL_BUFFER_SIZE);
-            dispatch_txs.push(dispatch_tx);
-            lane_handles.push(tokio::task::spawn_blocking({
-                let pool_path = pool_path.to_path_buf();
-                let hostname = hostname.to_string();
-                let share = share.clone();
-                let results_tx = results_tx.clone();
-                let progress = progress.clone();
-                let cancel_token = cancel_token.clone();
-                let span = span.clone();
-                move || {
-                    materialize_lane(
-                        dispatch_rx,
-                        pool_path,
-                        hostname,
-                        share,
-                        results_tx,
-                        progress,
-                        cancel_token,
-                        span,
-                    )
-                }
-            }));
-        }
-        drop(results_tx); // the coordinator's `results_rx` closes once every lane above finishes
-
-        let aggregate_handle = tokio::spawn(aggregate_materialize_results(results_rx));
-
-        let (removed, remove_failed_paths) = dispatch_entries(
-            diff_stream,
-            share_root,
-            dispatch_txs,
-            hostname.to_string(),
-            share.clone(),
-            cancel_token.clone(),
-        )
-        .await;
-
-        for lane_joined in futures::future::join_all(lane_handles).await {
-            lane_joined?; // propagate a lane-thread panic
-        }
-        let (added, modified, failed_add_modify_paths, mut pending_dir_permissions) =
-            aggregate_handle.await?;
-        let skipped = failed_add_modify_paths.len() + remove_failed_paths.len();
-
-        output.added += added;
-        output.modified += modified;
-        output.removed += removed;
-        output.skipped += skipped;
+        let totals = sync_share(&context, &share_paths, &backup_manifest, &snapshot).await?;
+        output.added += totals.added;
+        output.modified += totals.modified;
+        output.removed += totals.removed;
+        output.skipped += totals.skipped;
         if cancel_token.is_cancelled() {
             output.cancelled = true;
-        }
-
-        // Deepest first, so an ancestor's permissions are only tightened
-        // after every path underneath it has already been created. Safe to
-        // run only now, after every lane above has finished (`join_all`
-        // returned): every `Add`/`Modify` in this share — from every lane —
-        // has already been materialized.
-        pending_dir_permissions
-            .sort_by_key(|(path, _, _)| std::cmp::Reverse(path.components().count()));
-        for (path, mode, source_os) in pending_dir_permissions {
-            fs_materialize::set_directory_permissions(&path, mode, source_os).await;
-        }
-
-        // Commit a snapshot reflecting what's actually on disk, not an
-        // all-or-nothing "every entry landed" gate: a single stuck entry
-        // must not freeze the rest of the share's progress forever (it used
-        // to — one skip meant the whole share re-diffed from scratch every
-        // run). `backup_manifest`'s entries minus whatever failed to
-        // Add/Modify is what's really there; a failed `Remove` leaves its
-        // path physically present too, so its old snapshot entry is carried
-        // forward instead of dropped, or the next diff would never notice
-        // it still needs removing.
-        //
-        // Skipped only on `cancelled`: `dispatch_entries` breaks out of the
-        // diff stream immediately on cancel, so entries further down that
-        // stream never got an outcome (`Applied` or `Skipped`) at all —
-        // there is no way to tell which of `backup_manifest`'s entries they
-        // were, so a partial commit can't be built safely. The whole
-        // snapshot is left untouched instead, same as before.
-        if cancel_token.is_cancelled() {
-            warn!(
-                "dir archive for {hostname} (share {share}): snapshot not updated \
-                 (cancelled, {skipped} entr{plural} skipped) — next run will retry",
-                plural = if skipped == 1 { "y" } else { "ies" }
-            );
-        } else {
-            let remove_failed_paths: HashSet<PathBuf> = remove_failed_paths.into_iter().collect();
-
-            let survivors = backup_manifest
-                .read_manifest_entries()
-                .filter(|entry| future::ready(!failed_add_modify_paths.contains(&entry.path())));
-            let kept_removed = snapshot
-                .read_manifest_entries()
-                .filter(|entry| future::ready(remove_failed_paths.contains(&entry.path())));
-
-            save_file(
-                &snapshot.manifest_path,
-                survivors.chain(kept_removed),
-                true,
-                CompressionFormat::Zstd,
-            )
-            .await?;
-
-            if skipped > 0 {
-                warn!(
-                    "dir archive for {hostname} (share {share}): snapshot partially updated \
-                     ({skipped} entr{plural} skipped) — next run will retry just those",
-                    plural = if skipped == 1 { "y" } else { "ies" }
-                );
-            }
-        }
-
-        if cancel_token.is_cancelled() {
             break;
         }
     }
@@ -520,8 +503,165 @@ pub async fn sync_host_dir_archive(
     Ok(output)
 }
 
+async fn sync_share(
+    context: &ShareContext,
+    all_shares: &[String],
+    backup_manifest: &Manifest,
+    snapshot: &Manifest,
+) -> Result<ShareTotals> {
+    let ShareContext {
+        host_dir,
+        hostname,
+        share,
+        cancel_token,
+        ..
+    } = context;
+
+    let plan = MirrorPlan::inspect(
+        backup_manifest,
+        share,
+        all_shares,
+        Some(host_dir.clone()),
+        cancel_token,
+    )
+    .await?;
+    if cancel_token.is_cancelled() {
+        return Ok(ShareTotals::default());
+    }
+    let index = load_snapshot(Some(host_dir), snapshot).await?;
+
+    // The snapshot must stop claiming what is not on the disk *before* the
+    // directories are put back: if this run is interrupted in between, nothing
+    // else would tell the next one that they lack their content.
+    if plan.has_outdated() {
+        let outdated = |entry: &FileManifest| plan.is_outdated(entry);
+        if index.walk().any(|entry| outdated(&entry.manifest)) {
+            let kept = index
+                .walk()
+                .filter(|entry| !outdated(&entry.manifest))
+                .map(|entry| entry.manifest.clone());
+            save_snapshot(host_dir, snapshot, stream::iter(kept)).await?;
+        }
+    }
+    for path in plan.misplaced_dirs() {
+        let (host_dir, path) = (host_dir.clone(), path.clone());
+        spawn_blocking(move || {
+            // The entries below it then fail one by one, and are reported.
+            if let Err(err) = host_dir.replace_with_dir(&path) {
+                warn!("Cannot replace {path:?} with a directory: {err}");
+            }
+        })
+        .await?;
+    }
+
+    let changes = compare_index_with_manifest(index, backup_manifest.clone(), |entry| {
+        plan.is_outdated(entry) || plan.check(entry).is_err()
+    });
+    let mut totals = apply_changes(changes, &plan, context).await?;
+
+    // Deepest first, so an ancestor's permissions are only tightened
+    // after every path underneath it has already been created. Safe to
+    // run only now, after every lane and every removal: nothing is
+    // written in this share any more.
+    let mut dir_permissions = std::mem::take(&mut totals.dir_permissions);
+    let permissions_dir = host_dir.clone();
+    spawn_blocking(move || {
+        dir_permissions.sort_by_key(|(path, _, _)| std::cmp::Reverse(path.components().count()));
+        for (path, mode, source_os) in dir_permissions {
+            fs_materialize::set_directory_permissions(&permissions_dir, &path, mode, source_os);
+        }
+    })
+    .await?;
+
+    // Commit a snapshot reflecting what's actually on disk, not an
+    // all-or-nothing "every entry landed" gate: a single stuck entry
+    // must not freeze the rest of the share's progress forever (it used
+    // to — one skip meant the whole share re-diffed from scratch every
+    // run). `backup_manifest`'s entries minus whatever failed to
+    // Add/Modify is what's really there; a failed `Remove` leaves its
+    // path physically present too, so its old snapshot entry is carried
+    // forward instead of dropped, or the next diff would never notice
+    // it still needs removing.
+    //
+    // Skipped only on `cancelled`: `apply_changes` breaks out of the
+    // diff stream immediately on cancel, so entries further down that
+    // stream never got an outcome (`Applied` or `Skipped`) at all —
+    // there is no way to tell which of `backup_manifest`'s entries they
+    // were, so a partial commit can't be built safely.
+    let skipped = totals.skipped;
+    let plural = if skipped == 1 { "y" } else { "ies" };
+    if cancel_token.is_cancelled() {
+        warn!(
+            "dir archive for {hostname} (share {share}): snapshot not updated \
+             (cancelled, {skipped} entr{plural} skipped) — next run will retry"
+        );
+        return Ok(totals);
+    }
+
+    let survivors = backup_manifest
+        .read_manifest_entries()
+        .filter(|entry| future::ready(!totals.failed_paths.contains(&entry.path())));
+    let not_removed = stream::iter(totals.not_removed.iter().cloned());
+    save_snapshot(host_dir, snapshot, survivors.chain(not_removed)).await?;
+
+    if skipped > 0 {
+        warn!(
+            "dir archive for {hostname} (share {share}): snapshot partially updated \
+             ({skipped} entr{plural} skipped) — next run will retry just those"
+        );
+    }
+    Ok(totals)
+}
+
+/// Streams what a [`sync_host_dir_archive`] run would change, without
+/// applying it. The entries it would refuse are left out.
+fn planned_changes<'a>(
+    backups: &'a Backups,
+    hostname: &'a str,
+    backup: &'a Backup,
+    destination_dir: &'a Path,
+) -> impl Stream<Item = Result<ManifestChange>> + 'a {
+    async_stream::try_stream!({
+        let dest_root = destination_dir.join(hostname);
+        let share_paths = backups.get_backup_share_paths(hostname, backup.id).await;
+        let host_dir = ConfinedDir::open(destination_dir, hostname)
+            .wrap_err_with(|| format!("Cannot use {dest_root:?} as an archive directory"))?
+            .map(Arc::new);
+
+        for share in &share_paths {
+            let backup_manifest = backups.get_manifest(hostname, backup.id, share);
+            let snapshot = snapshot_manifest(&dest_root, share);
+            let plan = MirrorPlan::inspect(
+                &backup_manifest,
+                share,
+                &share_paths,
+                host_dir.clone(),
+                &CancellationToken::new(),
+            )
+            .await?;
+            let index = load_snapshot(host_dir.as_deref(), &snapshot).await?;
+
+            let changes = compare_index_with_manifest(index, backup_manifest, |entry| {
+                plan.is_outdated(entry)
+            });
+            pin_mut!(changes);
+            while let Some(change) = changes.next().await {
+                let checked = match change.entry_type {
+                    EntryType::Remove => plan.check_removal(&change.manifest).map(drop),
+                    _ => plan.check(&change.manifest).map(drop),
+                };
+                match checked {
+                    Ok(()) => yield change,
+                    Err(err) => warn!("{:?} (share {share}): {err}", change.manifest.path()),
+                }
+            }
+        }
+    })
+}
+
 /// Computes what a [`sync_host_dir_archive`] run would change, without
-/// applying it — used for `ws_console archive diff` / dry-runs.
+/// applying it — used for `ws_console archive diff` / dry-runs. The entries
+/// that a run would refuse are only logged.
 ///
 /// # Errors
 /// Returns an error if a manifest cannot be read.
@@ -531,21 +671,12 @@ pub async fn diff_host_dir_archive(
     backup: &Backup,
     destination_dir: &Path,
 ) -> Result<Vec<FileManifestJournalEntry>> {
-    let dest_root = destination_dir.join(hostname);
-    let share_paths = backups.get_backup_share_paths(hostname, backup.id).await;
-
     let mut entries = Vec::new();
-    for share in &share_paths {
-        let backup_manifest = backups.get_manifest(hostname, backup.id, share);
-        let snapshot = snapshot_manifest(&dest_root, share);
-
-        let diff_stream = generate_compare_stream_from_manifests(snapshot, backup_manifest);
-        pin_mut!(diff_stream);
-        while let Some(entry) = diff_stream.next().await {
-            entries.push(entry);
-        }
+    let changes = planned_changes(backups, hostname, backup, destination_dir);
+    pin_mut!(changes);
+    while let Some(change) = changes.next().await {
+        entries.push(change?.into());
     }
-
     Ok(entries)
 }
 
@@ -553,7 +684,7 @@ pub async fn diff_host_dir_archive(
 /// `hostname`/`backup` would write — used to derive `dir` mode's
 /// `progress_max` upfront, since (unlike tar-family) `Backup::file_size`
 /// would count the whole backup rather than just the delta this run
-/// actually writes.
+/// actually writes. A change of permissions alone writes nothing.
 ///
 /// # Errors
 /// Returns an error if a manifest cannot be read.
@@ -563,13 +694,12 @@ pub async fn dir_diff_total_size(
     backup: &Backup,
     destination_dir: &Path,
 ) -> Result<u64> {
-    let entries = diff_host_dir_archive(backups, hostname, backup, destination_dir).await?;
-    let total = entries
-        .into_iter()
-        .filter(|entry| matches!(entry.entry_type(), EntryType::Add | EntryType::Modify))
-        .filter_map(|entry| entry.manifest)
-        .map(|manifest| manifest.size())
-        .sum();
+    let mut total = 0;
+    let changes = planned_changes(backups, hostname, backup, destination_dir);
+    pin_mut!(changes);
+    while let Some(change) = changes.next().await {
+        total += change?.transfer_size();
+    }
     Ok(total)
 }
 
@@ -580,7 +710,6 @@ mod tests {
     use crate::pool::PoolChunkWrapper;
     use crate::{ChunkAlgorithm, FileManifest, FileManifestStat, FileManifestType};
     use chrono::Local;
-    use std::sync::Arc;
     use uuid::Uuid;
 
     fn fake_backup(id: Uuid) -> Backup {
@@ -997,7 +1126,7 @@ mod tests {
     /// This is the case that distinguishes a correct `Add`/`Modify` lane
     /// partition from a merely lucky one: an entire directory subtree
     /// disappearing (`old_dir/` and its 3 children, all `Remove`, the last
-    /// one via `fs_materialize::remove_entry`'s `remove_dir_all`) in the
+    /// one via ``ConfinedDir::remove`) in the
     /// *same* run as a large number of brand-new files spread across
     /// several materialize lanes (well beyond `archive_reader_worker_count`'s
     /// default of 4, so lanes are genuinely running concurrently, not just
