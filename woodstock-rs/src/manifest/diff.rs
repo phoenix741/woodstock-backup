@@ -21,6 +21,8 @@ pub(crate) struct ManifestChange {
     pub entry_type: EntryType,
     /// The entry after the change, or the removed one.
     pub manifest: FileManifest,
+    /// The entry before a `Modify`.
+    pub previous: Option<Box<FileManifest>>,
     /// A `Modify` of the permission bits alone: the content is the same.
     pub permissions_only: bool,
 }
@@ -121,21 +123,25 @@ pub(crate) fn compare_index_with_manifest(
         pin_mut!(stream_target);
 
         while let Some(manifest) = stream_target.next().await {
-            let (entry_type, permissions_only) = match source.mark(&manifest.path) {
-                None => (EntryType::Add, false),
+            let (previous, permissions_only) = match source.mark(&manifest.path) {
+                None => (None, false),
                 Some(entry) => {
-                    if content_differs(&entry.manifest, &manifest) || is_outdated(&manifest) {
-                        (EntryType::Modify, false)
-                    } else if permissions_differ(&entry.manifest, &manifest) {
-                        (EntryType::Modify, true)
-                    } else {
+                    let permissions_only =
+                        !content_differs(&entry.manifest, &manifest) && !is_outdated(&manifest);
+                    if permissions_only && !permissions_differ(&entry.manifest, &manifest) {
                         continue;
                     }
+                    (Some(Box::new(entry.manifest.clone())), permissions_only)
                 }
             };
             yield ManifestChange {
-                entry_type,
+                entry_type: if previous.is_some() {
+                    EntryType::Modify
+                } else {
+                    EntryType::Add
+                },
                 manifest,
+                previous,
                 permissions_only,
             };
         }
@@ -144,6 +150,7 @@ pub(crate) fn compare_index_with_manifest(
             yield ManifestChange {
                 entry_type: EntryType::Remove,
                 manifest: entry.manifest.clone(),
+                previous: None,
                 permissions_only: false,
             };
         }

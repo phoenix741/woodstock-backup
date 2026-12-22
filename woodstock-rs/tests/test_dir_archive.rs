@@ -9,9 +9,11 @@ use std::os::unix::fs::{symlink as fs_symlink, FileTypeExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use common::{dir, entry, symlink, tree, with_mode, Fixture, HOST, SHARE};
+use futures::StreamExt;
 use tokio_util::sync::CancellationToken;
 use woodstock::archiving::dir_sync::{
-    diff_host_dir_archive, dir_diff_total_size, sync_host_dir_archive, DirSyncOutput,
+    diff_host_dir_archive, dir_diff_total_size, snapshot_manifest, sync_host_dir_archive,
+    DirSyncOutput,
 };
 use woodstock::config::Backup;
 use woodstock::{EntryType, FileManifest, FileManifestType};
@@ -48,6 +50,18 @@ impl Fixture {
 
     fn mirror(&self) -> PathBuf {
         self.destination().join(HOST).join("share")
+    }
+
+    /// What the archive manifest says is in the mirror.
+    async fn archived_paths(&self) -> Vec<String> {
+        let manifest = snapshot_manifest(&self.destination().join(HOST), SHARE);
+        let mut paths: Vec<_> = manifest
+            .read_manifest_entries()
+            .map(|entry| entry.path().display().to_string())
+            .collect()
+            .await;
+        paths.sort();
+        paths
     }
 
     fn assert_outside_untouched(&self) {
@@ -272,8 +286,7 @@ async fn an_entry_archived_out_of_the_destination_is_never_removed() {
     let host = Fixture::new();
     let outside = host.outside();
     let backup = host.backup(vec![]).await;
-    let archive_manifest =
-        woodstock::archiving::dir_sync::snapshot_manifest(&host.destination().join(HOST), SHARE);
+    let archive_manifest = snapshot_manifest(&host.destination().join(HOST), SHARE);
     let archived = vec![
         host.file("../../../outside/witness", b"untouched").await,
         host.file(&outside.join("witness").display().to_string(), b"untouched")
@@ -569,4 +582,86 @@ async fn a_long_name_that_is_not_utf8_is_archived() {
 
     let path = host.mirror().join(std::ffi::OsStr::from_bytes(&name));
     assert_eq!(std::fs::read(path).unwrap(), b"content");
+}
+
+/// A regular file whose content cannot be read from the pool.
+fn unreadable(path: &str) -> FileManifest {
+    let mut entry = entry(path, FileManifestType::RegularFile, 0o644);
+    entry.chunks = vec![vec![0xAB; 32]];
+    entry.hash = vec![0xAB; 32];
+    entry
+}
+
+/// The old version stays on the disk: its place must not be forgotten.
+#[tokio::test]
+async fn what_a_failed_change_leaves_on_the_disk_is_removed_with_its_entry() {
+    let host = Fixture::new();
+    let old_file = host.file("x", b"old").await;
+    let old_child = host.file("x/child", b"old").await;
+
+    for (old, left) in [
+        (vec![old_file], vec!["x f:old"]),
+        (vec![symlink("x", "target")], vec!["x l:target"]),
+        (vec![dir("x"), old_child], vec!["x d"]),
+    ] {
+        host.archive_and_settle(old).await;
+
+        let failing = host.backup(vec![unreadable("x")]).await;
+        for _ in 0..2 {
+            assert_eq!(host.sync(&failing).await.skipped, 1, "retried by each run");
+            assert_eq!(tree(&host.mirror()), left);
+            assert_eq!(host.archived_paths().await, ["x"]);
+        }
+
+        let gone = host.archive_and_settle(vec![]).await;
+        assert_eq!(gone.removed, 1);
+        assert_eq!(tree(&host.mirror()), [""; 0], "{left:?} is orphaned");
+    }
+}
+
+#[tokio::test]
+async fn a_failed_change_is_applied_once_its_content_is_readable() {
+    let host = Fixture::new();
+    let old = host.file("file", b"old").await;
+    host.archive_and_settle(vec![old]).await;
+
+    let new = host.file("file", b"new").await;
+    let mut broken = unreadable("file");
+    broken.hash.clone_from(&new.hash);
+    assert_eq!(host.archive(vec![broken]).await.skipped, 1);
+
+    let output = host.archive_and_settle(vec![new]).await;
+    assert_eq!(counts(&output), (0, 1, 0, 0));
+    assert_eq!(tree(&host.mirror()), ["file f:new"]);
+}
+
+/// The permissions alone cannot be applied to a file that someone deleted: it is copied again.
+#[tokio::test]
+async fn a_failed_change_of_a_file_missing_from_the_disk_is_not_kept() {
+    let host = Fixture::new();
+    let file = host.file("file", b"content").await;
+    host.archive_and_settle(vec![file.clone()]).await;
+    std::fs::remove_file(host.mirror().join("file")).unwrap();
+
+    let backup = host.backup(vec![with_mode(file, 0o600)]).await;
+    assert_eq!(host.sync(&backup).await.skipped, 1);
+    assert_eq!(host.archived_paths().await, [""; 0]);
+
+    assert_eq!(counts(&host.sync(&backup).await), (1, 0, 0, 0));
+    assert_eq!(tree(&host.mirror()), ["file f:content"]);
+}
+
+/// A file that has entries below it is refused, while the directory it was stays in use.
+#[tokio::test]
+async fn a_directory_kept_by_a_refused_change_is_removed_with_its_entry() {
+    let host = Fixture::new();
+    let child = host.file("x/child", b"child").await;
+    host.archive_and_settle(vec![dir("x"), child.clone()]).await;
+
+    let file = host.file("x", b"file").await;
+    assert_eq!(host.archive(vec![file, child]).await.skipped, 1);
+    assert_eq!(tree(&host.mirror()), ["x d", "x/child f:child"]);
+
+    host.archive_and_settle(vec![]).await;
+    assert_eq!(tree(&host.mirror()), [""; 0]);
 }

@@ -222,6 +222,42 @@ impl MirrorPlan {
             })
     }
 
+    /// Whether `entry`, of the archive manifest, still describes what is on the disk after its
+    /// replacement failed: something of its type, and the same target for a link. The content
+    /// of a file is not read, since a file is only replaced as a whole.
+    ///
+    /// Such an entry can stay in the archive manifest without hiding the failure from the
+    /// next run: it differs from the one of the backup, or [`Self::check`] refuses the latter,
+    /// or [`Self::is_outdated`] is computed again from the disk. An entry below a directory
+    /// that was missing is not on the disk, and would be mistaken for an archived one.
+    pub(super) fn is_still_there(&self, entry: &FileManifest, host_dir: &ConfinedDir) -> bool {
+        let Ok(path) = self.locate(entry) else {
+            return false;
+        };
+        match host_dir.inspect(&path) {
+            Ok(OnDisk::Absent) => false,
+            Ok(OnDisk::Directory) => entry.file_mode() == FileManifestType::Directory,
+            Ok(OnDisk::Symlink(target)) => {
+                entry.file_mode() == FileManifestType::Symlink
+                    && target.as_os_str() == vec_to_path(&entry.symlink).as_os_str()
+            }
+            Ok(OnDisk::File) => matches!(
+                entry.file_mode(),
+                FileManifestType::RegularFile | FileManifestType::Unknown
+            ),
+            Ok(OnDisk::Special) => matches!(
+                entry.file_mode(),
+                FileManifestType::Fifo
+                    | FileManifestType::BlockDevice
+                    | FileManifestType::CharacterDevice
+            ),
+            Err(err) => {
+                warn!("Cannot check {path:?} in the archive: {err}");
+                false
+            }
+        }
+    }
+
     /// Whether [`Self::is_outdated`] may be true for some entry.
     pub(super) fn has_outdated(&self) -> bool {
         !self.outdated.is_empty()

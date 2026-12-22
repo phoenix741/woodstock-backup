@@ -15,7 +15,7 @@
 //! content of a manifest cannot make a run touch anything out of
 //! `<dest>/<hostname>`.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -121,10 +121,9 @@ type DirPermission = (PathBuf, u32, SourceOs);
 
 /// Outcome of one `Add`/`Modify` entry, reported back to
 /// [`aggregate_materialize_results`] — including a skip (failed,
-/// `error!`-logged entry) with the manifest path it targeted: the caller
-/// needs that path to exclude it from the new snapshot, so the rest of the
-/// share's successfully-applied entries can still be committed (see
-/// [`sync_host_dir_archive`]'s snapshot-commit logic).
+/// `error!`-logged entry) with the manifest path it targeted and the entry
+/// that was there before, which the caller needs to write the new archive
+/// manifest (see [`sync_share`]).
 enum MaterializeOutcome {
     Applied {
         entry_type: EntryType,
@@ -132,7 +131,17 @@ enum MaterializeOutcome {
     },
     Skipped {
         path: PathBuf,
+        previous: Option<Box<FileManifest>>,
     },
+}
+
+impl MaterializeOutcome {
+    fn skipped(change: ManifestChange) -> Self {
+        Self::Skipped {
+            path: change.manifest.path(),
+            previous: change.previous,
+        }
+    }
 }
 
 /// What a share's run did, whoever did it.
@@ -142,8 +151,9 @@ struct ShareTotals {
     modified: usize,
     removed: usize,
     skipped: usize,
-    /// Manifest paths of the `Add`/`Modify` that are not on the disk.
-    failed_paths: HashSet<PathBuf>,
+    /// Manifest paths of the `Add`/`Modify` that are not on the disk, with
+    /// the entry that a `Modify` was to replace.
+    failed: HashMap<PathBuf, Option<Box<FileManifest>>>,
     /// Entries whose `Remove` failed: they are still on the disk.
     not_removed: Vec<FileManifest>,
     dir_permissions: Vec<DirPermission>,
@@ -265,14 +275,14 @@ async fn apply_changes(
             Err(err) => {
                 let path = change.manifest.path();
                 error!("Skipping {path:?} in dir archive for {hostname} (share {share}): {err}");
-                refused.push(path);
+                refused.push((path, change.previous));
             }
         }
     }
 
     let mut totals = lanes.finish().await?;
     totals.skipped += refused.len();
-    totals.failed_paths.extend(refused);
+    totals.failed.extend(refused);
 
     let mut next = first_removal;
     while let Some(ManifestChange { manifest, .. }) = next {
@@ -338,11 +348,9 @@ fn materialize_lane(
         async move {
             while let Some(MaterializeTask { path, change }) = dispatch_rx.recv().await {
                 let outcome = if context.cancel_token.is_cancelled() {
-                    MaterializeOutcome::Skipped {
-                        path: change.manifest.path(),
-                    }
+                    MaterializeOutcome::skipped(change)
                 } else {
-                    materialize(context, path, &change).await
+                    materialize(context, path, change).await
                 };
                 if results_tx.send(outcome).await.is_err() {
                     return; // coordinator gone — nothing more to usefully report
@@ -356,7 +364,7 @@ fn materialize_lane(
 async fn materialize(
     context: &ShareContext,
     path: PathBuf,
-    change: &ManifestChange,
+    change: ManifestChange,
 ) -> MaterializeOutcome {
     let entry = &change.manifest;
     let result = if change.permissions_only {
@@ -369,7 +377,7 @@ async fn materialize(
             "Skipping {path:?} in dir archive for {} (share {}): {err}",
             context.hostname, context.share
         );
-        return MaterializeOutcome::Skipped { path: entry.path() };
+        return MaterializeOutcome::skipped(change);
     }
 
     if let Some(progress) = &context.progress {
@@ -405,9 +413,9 @@ async fn aggregate_materialize_results(
                 }
                 totals.dir_permissions.extend(dir_permission);
             }
-            MaterializeOutcome::Skipped { path } => {
+            MaterializeOutcome::Skipped { path, previous } => {
                 totals.skipped += 1;
-                totals.failed_paths.insert(path);
+                totals.failed.insert(path, previous);
             }
         }
     }
@@ -440,8 +448,9 @@ async fn aggregate_materialize_results(
 /// Without an `Err`, a share whose entries were all applied gets its
 /// snapshot fully replaced by `backup_manifest`. If some entries were
 /// skipped (see [`DirSyncOutput::skipped`]), the snapshot is still
-/// committed, minus exactly those entries (plus any failed `Remove`'s old
-/// entry, kept so it's retried too) — one stuck entry no longer freezes the
+/// committed, minus exactly those entries (plus the old entry of a failed
+/// `Remove` or `Modify` whose old version is still on the disk, so that it is
+/// removed once it leaves the backup) — one stuck entry no longer freezes the
 /// rest of the share's progress. Only a cancelled run (see
 /// [`DirSyncOutput::cancelled`]) skips the commit entirely: [`apply_changes`]
 /// stops consuming the diff stream immediately on cancel, so entries further
@@ -578,10 +587,10 @@ async fn sync_share(
     // must not freeze the rest of the share's progress forever (it used
     // to — one skip meant the whole share re-diffed from scratch every
     // run). `backup_manifest`'s entries minus whatever failed to
-    // Add/Modify is what's really there; a failed `Remove` leaves its
-    // path physically present too, so its old snapshot entry is carried
-    // forward instead of dropped, or the next diff would never notice
-    // it still needs removing.
+    // Add/Modify is what's really there; a failed `Remove` or `Modify`
+    // leaves the old version physically present too, so its old entry
+    // is carried forward instead of dropped, or no later diff would
+    // notice that it still needs removing.
     //
     // Skipped only on `cancelled`: `apply_changes` breaks out of the
     // diff stream immediately on cancel, so entries further down that
@@ -598,11 +607,31 @@ async fn sync_share(
         return Ok(totals);
     }
 
+    let previous: Vec<_> = totals
+        .failed
+        .values_mut()
+        .filter_map(Option::take)
+        .collect();
+    let checked_dir = host_dir.clone();
+    let not_replaced = spawn_blocking(move || {
+        previous
+            .into_iter()
+            .map(|entry| *entry)
+            .filter(|entry| plan.is_still_there(entry, &checked_dir))
+            .collect::<Vec<_>>()
+    })
+    .await?;
+
     let survivors = backup_manifest
         .read_manifest_entries()
-        .filter(|entry| future::ready(!totals.failed_paths.contains(&entry.path())));
-    let not_removed = stream::iter(totals.not_removed.iter().cloned());
-    save_snapshot(host_dir, snapshot, survivors.chain(not_removed)).await?;
+        .filter(|entry| future::ready(!totals.failed.contains_key(&entry.path())));
+    let left_in_place = not_replaced.into_iter().chain(totals.not_removed.drain(..));
+    save_snapshot(
+        host_dir,
+        snapshot,
+        survivors.chain(stream::iter(left_in_place)),
+    )
+    .await?;
 
     if skipped > 0 {
         warn!(
