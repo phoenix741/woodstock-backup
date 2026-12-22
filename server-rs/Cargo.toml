@@ -203,6 +203,8 @@ lru.workspace = true
 hostname = { workspace = true }
 
 sysinfo = { workspace = true }
+# O_NOFOLLOW, to open the log of a job
+libc = "0.2"
 
 [dev-dependencies]
 # Signature verification of the generated certificates

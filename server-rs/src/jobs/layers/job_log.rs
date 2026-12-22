@@ -131,6 +131,12 @@ impl SpanLogEntry {
     }
 }
 
+/// Fichier de log d'un job dans `jobs_path` : tous les niveaux, ou WARN et ERROR seulement.
+pub(crate) fn job_log_path(job_type: &str, task_id: &str, errors_only: bool) -> PathBuf {
+    let suffix = if errors_only { "-error" } else { "" };
+    PathBuf::from(format!("{job_type}-{task_id}{suffix}.log"))
+}
+
 // ---------------------------------------------------------------------------
 // Layer principal
 // ---------------------------------------------------------------------------
@@ -214,10 +220,9 @@ where
             }
             "remove" | "refcnt" | "fsck" | "archive" => {
                 let task_id = ext.task_id.as_deref().unwrap_or("unknown");
-                let base = format!("{job_type}-{task_id}");
                 self.open_entry(
-                    &self.jobs_path.join(format!("{base}.log")),
-                    &self.jobs_path.join(format!("{base}-error.log")),
+                    &self.jobs_path.join(job_log_path(&job_type, task_id, false)),
+                    &self.jobs_path.join(job_log_path(&job_type, task_id, true)),
                 )
             }
             _ => return,

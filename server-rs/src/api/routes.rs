@@ -36,6 +36,8 @@ use crate::graphql::{build_schema, graphql_router};
         handlers::backups::get_backup_xfer_log,
         handlers::files::list_files_or_shares,
         handlers::files::download_archive,
+        handlers::archive_jobs::get_archive_log,
+        handlers::archive_jobs::get_archive_error_log,
         handlers::server::clear_cache,
     ),
     components(
@@ -61,6 +63,7 @@ use crate::graphql::{build_schema, graphql_router};
         (name = "hosts", description = "Host management endpoints"),
         (name = "backups", description = "Backup management endpoints"),
         (name = "files", description = "File management and download endpoints"),
+        (name = "archive", description = "Archive job endpoints"),
         (name = "server", description = "Server management endpoints"),
         (name = "metrics", description = "Prometheus metrics endpoint"),
     )
@@ -109,6 +112,15 @@ pub fn create_router(state: ApiServerState, static_path: Option<String>) -> Rout
         .route(
             "/hosts/{name}/backups/{number}/files/download",
             get(handlers::files::download_archive),
+        )
+        // Logs of the archive jobs
+        .route(
+            "/archive-jobs/{job_id}/log/archive.log",
+            get(handlers::archive_jobs::get_archive_log),
+        )
+        .route(
+            "/archive-jobs/{job_id}/log/archive.error.log",
+            get(handlers::archive_jobs::get_archive_error_log),
         )
         // Server management endpoints
         .route("/server/cache/clear", post(handlers::server::clear_cache))
