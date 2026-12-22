@@ -5,7 +5,8 @@ use std::sync::Arc;
 use apalis_redis::RedisStorage;
 use eyre::Result;
 
-use crate::jobs::storage::enqueue;
+use crate::jobs::archive_claim::{claim_for_queued_job, release_claim};
+use crate::jobs::storage::{enqueue, enqueue_with_id, new_job_id};
 use chrono::Local;
 use tracing::{debug, instrument, warn};
 use uuid::Uuid;
@@ -15,6 +16,17 @@ use woodstock::server::backup::retention::get_backups_to_delete;
 use crate::jobs::progress::{JobKind, ProgressPublisher};
 use crate::jobs::redis_retry;
 use crate::jobs::types::*;
+
+/// What became of a request to run an archive profile.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ArchiveEnqueueOutcome {
+    /// Enqueued, with the id of the job.
+    Enqueued(String),
+    /// Nothing to archive: the profile no longer exists, or selects no host.
+    NoHostSelected,
+    /// Refused: a run of this profile is already queued or running.
+    AlreadyActive,
+}
 
 /// Contrat minimal pour les producteurs, pour faciliter les tests
 #[derive(Clone)]
@@ -227,16 +239,23 @@ impl Producers {
     /// Enqueues a single archive job covering `hostnames`, archived
     /// sequentially by the worker — not one job per host, so a profile
     /// drives its destination disk one host at a time rather than seeking
-    /// across it from N concurrent jobs. Returns `Ok(None)` without
-    /// enqueuing anything if `hostnames` is empty.
+    /// across it from N concurrent jobs.
+    ///
+    /// Refused while a run of the same profile is queued or running, whatever
+    /// the hosts of either run (see [`crate::jobs::archive_claim`]).
     #[instrument(skip(self))]
     pub async fn enqueue_archive_run(
         &mut self,
         profile_name: &str,
         hostnames: Vec<String>,
-    ) -> Result<Option<String>> {
+    ) -> Result<ArchiveEnqueueOutcome> {
         if hostnames.is_empty() {
-            return Ok(None);
+            return Ok(ArchiveEnqueueOutcome::NoHostSelected);
+        }
+
+        let id = new_job_id();
+        if !claim_for_queued_job(&self.redis_client, profile_name, &id).await? {
+            return Ok(ArchiveEnqueueOutcome::AlreadyActive);
         }
 
         let archive_job_data = ArchiveRunJobData {
@@ -244,7 +263,12 @@ impl Producers {
             hostnames,
         };
         let data = ArchiveJobData::Run(archive_job_data.clone());
-        let id = enqueue(&mut self.archive_storage, data).await?;
+        if let Err(e) = enqueue_with_id(&mut self.archive_storage, &id, data).await {
+            if let Err(e) = release_claim(&self.redis_client, profile_name, &id).await {
+                warn!("Failed to release the claim on archive profile '{profile_name}': {e}");
+            }
+            return Err(e);
+        }
 
         // No single `host` — this job spans every host in `hostnames`. The
         // host currently being archived is reported through the progress
@@ -253,7 +277,7 @@ impl Producers {
             .create_job_best_effort(&id, JobKind::with_archive(archive_job_data), None)
             .await;
 
-        Ok(Some(id))
+        Ok(ArchiveEnqueueOutcome::Enqueued(id))
     }
 
     /// Résout la sélection de machines d'un profil d'archivage et enqueue un
@@ -261,27 +285,21 @@ impl Producers {
     /// d'archivage ainsi que par tout déclenchement manuel qui ne cible pas
     /// un hôte précis (`host: None`).
     ///
-    /// Retourne l'identifiant du job enqueué, ou une liste vide si le profil
-    /// n'existe plus ou si sa sélection ne résout aucun hôte.
     #[instrument(skip(self, archiving))]
     pub async fn enqueue_archive_profile(
         &mut self,
         archiving: &ArchivingConfig,
         profile_name: &str,
-    ) -> Result<Vec<String>> {
+    ) -> Result<ArchiveEnqueueOutcome> {
         let profile = archiving.get_profile(profile_name).await?;
         let Some(profile) = profile else {
-            return Ok(Vec::new());
+            return Ok(ArchiveEnqueueOutcome::NoHostSelected);
         };
 
         let all_hosts = self.hosts.list_hosts().await?;
         let hosts = profile.host_selection.resolve(&all_hosts)?;
 
-        Ok(self
-            .enqueue_archive_run(profile_name, hosts)
-            .await?
-            .into_iter()
-            .collect())
+        self.enqueue_archive_run(profile_name, hosts).await
     }
 
     /// Applique la politique de rétention pour un hôte : calcule les sauvegardes à supprimer

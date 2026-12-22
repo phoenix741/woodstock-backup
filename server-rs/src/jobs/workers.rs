@@ -11,8 +11,9 @@ use super::progress::{
     clear_cancel_request, is_cancel_requested, spawn_cancel_watcher, JobKind, ProgressPublisher,
     ProgressUpdate,
 };
+use crate::jobs::archive_claim::RunningClaim;
 use crate::jobs::state::ApiWorkerState;
-use crate::jobs::storage::enqueue;
+use crate::jobs::storage::{enqueue, MAX_ATTEMPTS};
 use crate::jobs::types::*;
 use chrono::Local;
 use tokio::sync::mpsc;
@@ -982,9 +983,29 @@ impl JobExecutors {
     ) -> Result<()> {
         let profile_name = job.profile_name.clone();
         let jobs_path = state.config.path.jobs_path.clone();
+        let job_id = task_id.to_string();
+        let last_attempt = attempt.current() >= MAX_ATTEMPTS;
+
+        let redis_client = redis::Client::open(state.config.redis_url())
+            .wrap_err("Failed to open Redis client for the archive run")?;
+        let claim = match RunningClaim::take(&redis_client, &profile_name, &job_id).await? {
+            Some(claim) => claim,
+            None => {
+                // The claim of this job expired while it was waiting, and a newer run took
+                // its place. last_run is left alone: this run never executed.
+                warn!(
+                    "[{}] Skip archive run: another run of profile '{}' replaced it",
+                    task_id, profile_name
+                );
+                let _ = clear_cancel_request(&redis_client, &job_id).await;
+                self.publish_cancelled_archive(&task_id, &job.hostnames)
+                    .await;
+                return Ok(());
+            }
+        };
 
         let result = self
-            .handle_archive_run_inner(task_id.clone(), state, job, attempt)
+            .handle_archive_run_inner(task_id.clone(), state, job, attempt, redis_client)
             .await;
 
         // Persisted here — actual completion of this attempt (success, partial per-host
@@ -1004,6 +1025,12 @@ impl JobExecutors {
             );
         }
 
+        // Only now that last_run is persisted, or the scheduler could find the profile both
+        // free and still due. Before a retry, the claim is kept for the next attempt.
+        if result.is_ok() || last_attempt {
+            claim.release().await;
+        }
+
         result
     }
 
@@ -1013,6 +1040,7 @@ impl JobExecutors {
         state: Data<Arc<ApiWorkerState>>,
         job: ArchiveRunJobData,
         attempt: Attempt,
+        redis_client: redis::Client,
     ) -> Result<()> {
         info!(
             "[{}] Starting archive run for {} host(s) (profile: {}, attempt: {})",
@@ -1024,8 +1052,6 @@ impl JobExecutors {
 
         let context = Context::default();
 
-        let redis_client = redis::Client::open(state.config.redis_url())
-            .wrap_err("Failed to open Redis client for cancel-marker checks")?;
         if is_cancel_requested(&redis_client, &task_id.to_string())
             .await
             .unwrap_or(false)
