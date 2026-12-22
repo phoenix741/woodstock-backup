@@ -665,3 +665,63 @@ async fn a_directory_kept_by_a_refused_change_is_removed_with_its_entry() {
     host.archive_and_settle(vec![]).await;
     assert_eq!(tree(&host.mirror()), [""; 0]);
 }
+
+/// `/home` was archived as a part of `/`, then excluded from it as a share of its own.
+#[tokio::test]
+async fn a_share_does_not_remove_the_files_of_a_deeper_one() {
+    for home_already_archived in [false, true] {
+        for order in [["/", "/home"], ["/home", "/"]] {
+            let host = Fixture::new();
+            let user = vec![dir("user"), host.file("user/a", b"content").await];
+            let etc = host.file("etc/hosts", b"hosts").await;
+            let mut whole = vec![
+                dir("home"),
+                dir("home/user"),
+                host.file("home/user/a", b"content").await,
+                etc.clone(),
+            ];
+            whole.push(host.file("homework", b"old").await);
+
+            let mut shares = vec![("/", whole)];
+            if home_already_archived {
+                shares.push(("/home", user.clone()));
+            }
+            let backup = host.backup_shares(shares).await;
+            assert_eq!(host.sync(&backup).await.skipped, 0);
+
+            let shares = order.map(|share| match share {
+                "/" => (share, vec![etc.clone()]),
+                _ => (share, user.clone()),
+            });
+            let backup = host.backup_shares(shares.to_vec()).await;
+            let planned = diff_host_dir_archive(&host.backups, HOST, &backup, &host.destination())
+                .await
+                .unwrap();
+            let removed: Vec<_> = planned
+                .iter()
+                .filter(|entry| entry.entry_type() == EntryType::Remove)
+                .map(|entry| entry.path().display().to_string())
+                .collect();
+            assert_eq!(removed, ["homework"], "{order:?} {home_already_archived}");
+
+            let output = host.sync(&backup).await;
+            assert_eq!((output.removed, output.skipped), (1, 0));
+            let root = host.destination().join(HOST);
+            let expected = ["user d", "user/a f:content"];
+            assert_eq!(
+                tree(&root.join("home")),
+                expected,
+                "{order:?} {home_already_archived}"
+            );
+            assert!(!root.join("homework").exists());
+            assert_eq!(counts(&host.sync(&backup).await), (0, 0, 0, 0));
+
+            // From now on `/home` removes its own files.
+            let backup = host
+                .backup_shares(vec![("/", vec![etc]), ("/home", vec![dir("user")])])
+                .await;
+            assert_eq!(counts(&host.sync(&backup).await), (0, 0, 1, 0));
+            assert_eq!(tree(&root.join("home")), ["user d"]);
+        }
+    }
+}

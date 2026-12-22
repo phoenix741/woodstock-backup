@@ -290,7 +290,10 @@ async fn apply_changes(
             break;
         }
         let (result, forgotten) = match plan.check_removal(&manifest) {
-            Ok(None) => (Ok(()), false),
+            Ok(None) => {
+                next = changes.next().await;
+                continue;
+            }
             Ok(Some(path)) => {
                 let host_dir = context.host_dir.clone();
                 let removed = spawn_blocking(move || host_dir.remove(&path)).await?;
@@ -676,11 +679,12 @@ fn planned_changes<'a>(
             pin_mut!(changes);
             while let Some(change) = changes.next().await {
                 let checked = match change.entry_type {
-                    EntryType::Remove => plan.check_removal(&change.manifest).map(drop),
-                    _ => plan.check(&change.manifest).map(drop),
+                    EntryType::Remove => plan.check_removal(&change.manifest),
+                    _ => plan.check(&change.manifest).map(Some),
                 };
                 match checked {
-                    Ok(()) => yield change,
+                    Ok(Some(_)) => yield change,
+                    Ok(None) => {} // stays in place
                     Err(err) => warn!("{:?} (share {share}): {err}", change.manifest.path()),
                 }
             }

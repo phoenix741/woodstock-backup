@@ -23,6 +23,8 @@ use crate::{FileManifest, FileManifestType};
 pub(super) struct MirrorPlan {
     guard: ManifestGuard,
     share_root: PathBuf,
+    /// The roots of the other shares placed below this one, like `/home` for `/`.
+    deeper_roots: Vec<PathBuf>,
     /// The files where the archive manifests of the host are kept. The share `/` is written
     /// beside them.
     manifest_names: Vec<OsString>,
@@ -57,6 +59,11 @@ impl MirrorPlan {
                     let manifest = snapshot_manifest(Path::new(""), share);
                     manifest.manifest_path.file_name().map(OsString::from)
                 })
+                .collect(),
+            deeper_roots: share_roots
+                .iter()
+                .filter(|root| **root != share_root && root.starts_with(&share_root))
+                .cloned()
                 .collect(),
             share_root,
             ..Self::default()
@@ -203,13 +210,16 @@ impl MirrorPlan {
     }
 
     /// Returns what to remove from the disk for an `entry` that is no longer in the backup,
-    /// or `None` if its place is now taken by a directory.
+    /// or `None` if there is nothing to remove: the backup needs a directory there, or the
+    /// place belongs to a deeper share, which removes its own files.
     ///
     /// # Errors
     /// Returns the reason if the entry cannot have been archived where its path says.
     pub(super) fn check_removal(&self, entry: &FileManifest) -> Result<Option<PathBuf>> {
         let path = self.locate(entry)?;
-        Ok((!self.required_dirs.contains(&path)).then_some(path))
+        let stays = self.required_dirs.contains(&path)
+            || self.deeper_roots.iter().any(|root| path.starts_with(root));
+        Ok((!stays).then_some(path))
     }
 
     /// Whether the archive has to be written again at the place of `entry`, whatever its
