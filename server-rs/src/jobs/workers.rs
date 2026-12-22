@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use apalis::prelude::{Attempt, Data, TaskId};
 // plus d'import apalis Error ici, uniquement eyre::Result dans les handlers
-use eyre::{eyre, Result, WrapErr};
+use eyre::{eyre, Result};
 use tracing::instrument;
 
 use super::progress::{
@@ -129,8 +129,7 @@ impl JobExecutors {
         // A cancel requested while this job was still waiting in the Apalis
         // queue is handled the same way as a running-job cancel: same Redis
         // marker, checked here before any lock/manifest/snapshot exists.
-        let redis_client = redis::Client::open(state.config.redis_url())
-            .wrap_err("Failed to open Redis client for cancel-marker checks")?;
+        let redis_client = state.redis_client.clone();
         if is_cancel_requested(&redis_client, &task_id.to_string())
             .await
             .unwrap_or(false)
@@ -469,8 +468,7 @@ impl JobExecutors {
         // A cancel requested while this job was still waiting in the Apalis
         // queue — same Redis marker as a running-job cancel, checked before
         // any lock/connection exists.
-        let redis_client = redis::Client::open(state.config.redis_url())
-            .wrap_err("Failed to open Redis client for cancel-marker checks")?;
+        let redis_client = state.redis_client.clone();
         if is_cancel_requested(&redis_client, &task_id.to_string())
             .await
             .unwrap_or(false)
@@ -733,8 +731,7 @@ impl JobExecutors {
         );
         let context = Context::default();
 
-        let redis_client = redis::Client::open(state.config.redis_url())
-            .wrap_err("Failed to open Redis client for cancel-marker checks")?;
+        let redis_client = state.redis_client.clone();
         if is_cancel_requested(&redis_client, &task_id.to_string())
             .await
             .unwrap_or(false)
@@ -986,8 +983,7 @@ impl JobExecutors {
         let job_id = task_id.to_string();
         let last_attempt = attempt.current() >= MAX_ATTEMPTS;
 
-        let redis_client = redis::Client::open(state.config.redis_url())
-            .wrap_err("Failed to open Redis client for the archive run")?;
+        let redis_client = state.redis_client.clone();
         let claim = match RunningClaim::take(&redis_client, &profile_name, &job_id).await? {
             Some(claim) => claim,
             None => {
@@ -1005,7 +1001,7 @@ impl JobExecutors {
         };
 
         let result = self
-            .handle_archive_run_inner(task_id.clone(), state, job, attempt, redis_client)
+            .handle_archive_run_inner(task_id.clone(), state, job, attempt)
             .await;
 
         // Persisted here — actual completion of this attempt (success, partial per-host
@@ -1040,7 +1036,6 @@ impl JobExecutors {
         state: Data<Arc<ApiWorkerState>>,
         job: ArchiveRunJobData,
         attempt: Attempt,
-        redis_client: redis::Client,
     ) -> Result<()> {
         info!(
             "[{}] Starting archive run for {} host(s) (profile: {}, attempt: {})",
@@ -1051,6 +1046,7 @@ impl JobExecutors {
         );
 
         let context = Context::default();
+        let redis_client = state.redis_client.clone();
 
         if is_cancel_requested(&redis_client, &task_id.to_string())
             .await

@@ -86,7 +86,7 @@ async fn main() -> Result<()> {
     info!("Connecting to Redis at: {}", redis_url);
 
     woodstock::utils::service_registry::register_service(
-        redis_url.clone(),
+        redis_url,
         "scheduler",
         env!("CARGO_PKG_VERSION").to_string(),
     );
@@ -95,7 +95,7 @@ async fn main() -> Result<()> {
 
     // Producers to enqueue jobs when a host, archive profile, or nightly maintenance
     // is found due by the unified scanner loop below.
-    let redis_client = redis::Client::open(redis_url.clone())?;
+    let redis_client = state.redis_client.clone();
     let producers = Arc::new(Mutex::new(Producers::new(
         state.hosts.clone(),
         state.backups.clone(),

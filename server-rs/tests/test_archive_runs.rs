@@ -45,7 +45,7 @@ impl Server {
         let root = tempfile::tempdir().unwrap();
         let config = Arc::new(Configuration::from_backup_path(root.path().to_path_buf()));
         let state = Arc::new(ApiWorkerState::new(config.clone()).await.unwrap());
-        let redis = redis::Client::open(config.redis_url()).unwrap();
+        let redis = state.redis_client.clone();
         let queues = &state.apalis_redis_storage;
         let producers = Producers::new(
             // Without the Redis cache, shared between the tests.
