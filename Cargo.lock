@@ -6927,6 +6927,7 @@ dependencies = [
 name = "woodstock-rs"
 version = "2.1.0-alpha.21"
 dependencies = [
+ "acl-sys",
  "async-compression",
  "async-stream",
  "async-walkdir",

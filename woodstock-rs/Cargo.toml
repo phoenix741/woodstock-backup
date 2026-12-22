@@ -14,7 +14,7 @@ systemd-units = { enable = true }
 [features]
 default = ["mdns"]
 mdns = ["dep:mdns-sd"]
-acl = ["dep:posix-acl"]
+acl = ["dep:posix-acl", "dep:acl-sys"]
 xattr = ["dep:xattr"]
 
 [lib]
@@ -91,6 +91,8 @@ rustix = { version = "^1.1", features = ["fs"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 posix-acl = { version = "^1.2", optional = true }
+# The ACLs of an open file, which posix-acl does not have. Same version as the one it uses.
+acl-sys = { version = "^1.2", optional = true }
 
 [target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies]
 xattr = { version = "^1.7", optional = true }
