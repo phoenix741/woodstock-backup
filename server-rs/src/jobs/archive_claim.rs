@@ -130,6 +130,7 @@ pub async fn claim_expires_in(
 ///
 /// Dropping it stops the refresh but keeps the claim for the next execution of the job
 /// (retry, or redelivery after a crash). [`Self::release`] ends it.
+#[derive(Debug)]
 pub struct RunningClaim {
     client: Client,
     profile_name: String,
