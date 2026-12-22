@@ -29,7 +29,7 @@ This is the foundation of the project. It contains no executable binary (except 
   * Reading files from the pool (`FileManifestReader`).
   * `path_guard.rs` : `ManifestGuard`, refuses the entries that archives and restores must not write (see `ARCHIVING.md`, "Confinement").
 * `src/archiving/` : **Periodic archives** (see `ARCHIVING.md`).
-  * `tar_writer.rs` (tar family), `dir_sync.rs` / `mirror_plan.rs` / `fs_materialize.rs` (`dir` format).
+  * `tar_writer.rs` (tar family), `dir_sync.rs` / `mirror_layout.rs` / `fs_materialize.rs` (`dir` format).
   * `confined_dir.rs` : `ConfinedDir`, file operations that never leave a directory.
   * `destination_lock.rs` : one writer per (destination, host).
 * `src/config/` : **Configuration structures and metadata management**.

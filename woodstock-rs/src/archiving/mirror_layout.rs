@@ -22,7 +22,7 @@ use crate::{FileManifest, FileManifestType};
 
 /// Paths are relative to the directory of the host.
 #[derive(Debug, Default)]
-pub(super) struct MirrorPlan {
+pub(super) struct MirrorLayout {
     guard: ManifestGuard,
     share_root: PathBuf,
     /// The roots of the other shares placed below this one, like `/home` for `/`.
@@ -35,7 +35,7 @@ pub(super) struct MirrorPlan {
     required_dirs: HashSet<PathBuf>,
 }
 
-impl MirrorPlan {
+impl MirrorLayout {
     /// Reads the manifest of `share`. The result is incomplete if `cancel_token` fires.
     pub(super) async fn read(
         backup_manifest: &Manifest,
@@ -45,7 +45,7 @@ impl MirrorPlan {
     ) -> Self {
         let share_root = safe_share_prefix(share);
         let share_roots: Vec<_> = all_shares.iter().map(|s| safe_share_prefix(s)).collect();
-        let mut plan = Self {
+        let mut layout = Self {
             guard: ManifestGuard::new(share_roots.iter().map(PathBuf::as_path)),
             manifest_names: all_shares
                 .iter()
@@ -63,14 +63,14 @@ impl MirrorPlan {
             ..Self::default()
         };
 
-        plan.read_entries(backup_manifest, cancel_token).await;
+        layout.read_entries(backup_manifest, cancel_token).await;
 
         let foreign_roots = share_roots
             .iter()
             .flat_map(|root| root.ancestors())
             .map(Path::to_path_buf);
-        plan.required_dirs.extend(foreign_roots);
-        plan
+        layout.required_dirs.extend(foreign_roots);
+        layout
     }
 
     async fn read_entries(&mut self, backup_manifest: &Manifest, cancel_token: &CancellationToken) {

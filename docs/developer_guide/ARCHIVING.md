@@ -82,7 +82,7 @@ A run does not compare the mirror with the disk. What something else than a run 
 
 #### Order of the changes
 
-1. The directories whose place is taken by something else, according to the archive manifest, are put in place, parents first (`woodstock-rs/src/archiving/mirror_plan.rs`). The root of the share is looked up on the disk, since another share may have put something there. The missing ones are created by the first lane that needs them.
+1. The directories whose place is taken by something else, according to the archive manifest, are put in place, parents first (`woodstock-rs/src/archiving/mirror_layout.rs`). The root of the share is looked up on the disk, since another share may have put something there. The missing ones are created by the first lane that needs them.
 2. The lanes apply the `Add`/`Modify`, in any order: an entry placed below anything else than a directory is refused, so none depends on another.
 3. The `Remove` are applied one by one. A directory replaced by a link has been removed with its content in step 2: the `Remove` of its former children find nothing, and do not go through the link.
 4. The permissions of the directories are applied, deepest first. The owner always keeps access to them.

@@ -13,7 +13,7 @@ pub mod confined_dir;
 pub mod destination_lock;
 pub mod dir_sync;
 pub mod fs_materialize;
-mod mirror_plan;
+mod mirror_layout;
 pub mod state;
 pub mod tar_writer;
 

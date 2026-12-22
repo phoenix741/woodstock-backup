@@ -29,7 +29,7 @@ use tracing::{error, info, warn, Instrument};
 use super::archive_reader_worker_count;
 use super::confined_dir::{ConfinedDir, OnDisk};
 use super::fs_materialize;
-use super::mirror_plan::MirrorPlan;
+use super::mirror_layout::MirrorLayout;
 use super::tar_writer::ArchiveProgressCounters;
 use crate::config::{Backup, Backups, DEFAULT_CHANNEL_BUFFER_SIZE};
 use crate::manifest::{compare_index_with_manifest, IndexManifest, Manifest, ManifestChange};
@@ -247,7 +247,7 @@ impl Lanes {
 /// [`materialize_lane`]), but nothing new starts.
 async fn apply_changes(
     changes: impl Stream<Item = ManifestChange>,
-    plan: &MirrorPlan,
+    layout: &MirrorLayout,
     context: &ShareContext,
 ) -> Result<ShareTotals> {
     let ShareContext {
@@ -266,7 +266,7 @@ async fn apply_changes(
             first_removal = Some(change);
             break;
         }
-        match plan.check(&change.manifest) {
+        match layout.check(&change.manifest) {
             Ok(path) => {
                 if !lanes.dispatch(MaterializeTask { path, change }).await {
                     break;
@@ -289,7 +289,7 @@ async fn apply_changes(
         if context.cancel_token.is_cancelled() {
             break;
         }
-        let (result, forgotten) = match plan.check_removal(&manifest) {
+        let (result, forgotten) = match layout.check_removal(&manifest) {
             Ok(None) => {
                 next = changes.next().await;
                 continue;
@@ -535,22 +535,22 @@ async fn sync_share(
         ..
     } = context;
 
-    let plan = MirrorPlan::read(backup_manifest, share, all_shares, cancel_token).await;
+    let layout = MirrorLayout::read(backup_manifest, share, all_shares, cancel_token).await;
     if cancel_token.is_cancelled() {
         return Ok(ShareTotals::default());
     }
     let index = load_archive_manifest(Some(host_dir), archive_manifest).await?;
 
-    let in_the_way = plan.in_the_way(&index);
-    let share_root = plan.share_root().to_path_buf();
+    let in_the_way = layout.in_the_way(&index);
+    let share_root = layout.share_root().to_path_buf();
     let ready_dir = host_dir.clone();
     let still_in_the_way =
         spawn_blocking(move || make_way(&ready_dir, &share_root, in_the_way)).await?;
 
     let changes = compare_index_with_manifest(index, backup_manifest.clone(), |entry| {
-        plan.check(entry).is_err()
+        layout.check(entry).is_err()
     });
-    let mut totals = apply_changes(changes, &plan, context).await?;
+    let mut totals = apply_changes(changes, &layout, context).await?;
 
     // Deepest first, so an ancestor's permissions are only tightened
     // after every path underneath it has already been created. Safe to
@@ -606,7 +606,7 @@ async fn sync_share(
     let not_replaced = spawn_blocking(move || {
         previous
             .into_iter()
-            .filter(|entry| plan.is_still_there(entry, &checked_dir))
+            .filter(|entry| layout.is_still_there(entry, &checked_dir))
             .collect::<Vec<_>>()
     })
     .await?;
@@ -684,16 +684,16 @@ fn planned_changes<'a>(
             let backup_manifest = backups.get_manifest(hostname, backup.id, share);
             let archive_manifest = archive_manifest(&dest_root, share);
             let never_cancelled = CancellationToken::new();
-            let plan =
-                MirrorPlan::read(&backup_manifest, share, &share_paths, &never_cancelled).await;
+            let layout =
+                MirrorLayout::read(&backup_manifest, share, &share_paths, &never_cancelled).await;
             let index = load_archive_manifest(host_dir.as_ref(), &archive_manifest).await?;
 
             let changes = compare_index_with_manifest(index, backup_manifest, |_| false);
             pin_mut!(changes);
             while let Some(change) = changes.next().await {
                 let checked = match change.entry_type {
-                    EntryType::Remove => plan.check_removal(&change.manifest),
-                    _ => plan.check(&change.manifest).map(Some),
+                    EntryType::Remove => layout.check_removal(&change.manifest),
+                    _ => layout.check(&change.manifest).map(Some),
                 };
                 match checked {
                     Ok(Some(_)) => yield change,
