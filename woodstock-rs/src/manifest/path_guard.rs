@@ -122,14 +122,6 @@ impl ManifestGuard {
         self.link_above(path).is_some()
     }
 
-    /// Whether `path` is a link of the manifests that [`Self::check`] accepts.
-    pub(crate) fn is_accepted_link(&self, path: &Path) -> bool {
-        self.links.contains(&self.key(path))
-            && path
-                .parent()
-                .is_none_or(|parent| !self.is_through_link(parent))
-    }
-
     /// The closest link of the manifests among `path` and its parents.
     fn link_above<'a>(&self, path: &'a Path) -> Option<&'a Path> {
         if self.links.is_empty() {

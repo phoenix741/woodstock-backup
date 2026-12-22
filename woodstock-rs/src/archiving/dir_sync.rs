@@ -9,9 +9,8 @@
 //! [`crate::manifest::generate_compare_stream_from_manifests`]'s engine) and only the
 //! resulting `Add`/`Modify`/`Remove` entries are applied — no full re-copy.
 //!
-//! The directories and the links of the backup are also compared with the
-//! disk (see [`super::mirror_plan`]), and written again where they differ.
-//! Every access to the destination goes through a [`ConfinedDir`]: the
+//! The archive manifest is trusted: a change made to the mirror by something
+//! else than a run is not looked for. Every access to the destination goes through a [`ConfinedDir`]: the
 //! content of a manifest cannot make a run touch anything out of
 //! `<dest>/<hostname>`.
 
@@ -427,8 +426,7 @@ async fn aggregate_materialize_results(
 
 /// Syncs every share of `hostname`'s `backup` into
 /// `<destination_dir>/<hostname>/<share>/...`, applying only the diff
-/// between each share's archive manifest and its current backup manifest,
-/// plus what the disk lacks (see [`super::mirror_plan`]).
+/// between each share's archive manifest and its current backup manifest.
 ///
 /// `progress`, if given, has its `bytes`/`files` counters bumped by each
 /// `Add`/`Modify` entry as it is materialized — the same
@@ -465,8 +463,7 @@ async fn aggregate_materialize_results(
 /// applies them again if the backup still has them. It does not see what the
 /// interrupted run wrote or removed if the backup has since come back to what the
 /// archive manifest says: a file that was added, then left the backup, stays; one that was
-/// changed or removed, then came back as it was, is not copied again. Only the
-/// directories and the links are compared with the disk.
+/// changed or removed, then came back as it was, is not written again.
 pub async fn sync_host_dir_archive(
     backups: &Backups,
     pool_path: &Path,
@@ -538,45 +535,20 @@ async fn sync_share(
         ..
     } = context;
 
-    let plan = MirrorPlan::inspect(
-        backup_manifest,
-        share,
-        all_shares,
-        Some(host_dir.clone()),
-        cancel_token,
-    )
-    .await?;
+    let plan = MirrorPlan::read(backup_manifest, share, all_shares, cancel_token).await;
     if cancel_token.is_cancelled() {
         return Ok(ShareTotals::default());
     }
     let index = load_archive_manifest(Some(host_dir), archive_manifest).await?;
 
-    // The archive manifest must stop claiming what is not on the disk *before* the
-    // directories are put back: if this run is interrupted in between, nothing
-    // else would tell the next one that they lack their content.
-    if plan.has_outdated() {
-        let outdated = |entry: &FileManifest| plan.is_outdated(entry);
-        if index.walk().any(|entry| outdated(&entry.manifest)) {
-            let kept = index
-                .walk()
-                .filter(|entry| !outdated(&entry.manifest))
-                .map(|entry| entry.manifest.clone());
-            save_archive_manifest(host_dir, archive_manifest, stream::iter(kept)).await?;
-        }
-    }
-    for path in plan.misplaced_dirs() {
-        let (host_dir, path) = (host_dir.clone(), path.clone());
-        spawn_blocking(move || {
-            // The entries below it then fail one by one, and are reported.
-            if let Err(err) = host_dir.replace_with_dir(&path) {
-                warn!("Cannot replace {path:?} with a directory: {err}");
-            }
-        })
-        .await?;
-    }
+    let in_the_way = plan.in_the_way(&index);
+    let share_root = plan.share_root().to_path_buf();
+    let ready_dir = host_dir.clone();
+    let still_in_the_way =
+        spawn_blocking(move || make_way(&ready_dir, &share_root, in_the_way)).await?;
 
     let changes = compare_index_with_manifest(index, backup_manifest.clone(), |entry| {
-        plan.is_outdated(entry) || plan.check(entry).is_err()
+        plan.check(entry).is_err()
     });
     let mut totals = apply_changes(changes, &plan, context).await?;
 
@@ -623,12 +595,17 @@ async fn sync_share(
         .failed
         .values_mut()
         .filter_map(Option::take)
+        .map(|entry| *entry)
         .collect();
+    let previous = still_in_the_way
+        .into_iter()
+        .filter(|entry| !totals.failed.contains_key(&entry.path()))
+        .chain(previous)
+        .collect::<Vec<_>>();
     let checked_dir = host_dir.clone();
     let not_replaced = spawn_blocking(move || {
         previous
             .into_iter()
-            .map(|entry| *entry)
             .filter(|entry| plan.is_still_there(entry, &checked_dir))
             .collect::<Vec<_>>()
     })
@@ -654,6 +631,41 @@ async fn sync_share(
     Ok(totals)
 }
 
+/// Puts a directory where the backup needs one and the archive has something
+/// else, before anything is written below: the root of the share, whatever
+/// share put something there, then the places of `in_the_way`.
+///
+/// Returns the entries that could not be replaced. What the backup has below
+/// them then fails, and is reported.
+fn make_way(
+    host_dir: &ConfinedDir,
+    share_root: &Path,
+    in_the_way: Vec<(PathBuf, FileManifest)>,
+) -> Vec<FileManifest> {
+    let replace = |path: &Path| {
+        let replaced = match host_dir.inspect(path) {
+            // A missing directory is created with what goes in it.
+            Ok(OnDisk::Directory | OnDisk::Absent) => Ok(()),
+            Ok(_) => host_dir.replace_with_dir(path),
+            Err(err) => Err(err),
+        };
+        replaced
+            .inspect_err(|err| warn!("Cannot replace {path:?} with a directory: {err}"))
+            .is_ok()
+    };
+
+    let mut root_and_parents: Vec<_> = share_root.ancestors().collect();
+    root_and_parents.reverse();
+    for path in root_and_parents {
+        replace(path);
+    }
+    in_the_way
+        .into_iter()
+        .filter(|(path, _)| !replace(path))
+        .map(|(_, entry)| entry)
+        .collect()
+}
+
 /// Streams what a [`sync_host_dir_archive`] run would change, without
 /// applying it. The entries it would refuse are left out.
 fn planned_changes<'a>(
@@ -666,25 +678,17 @@ fn planned_changes<'a>(
         let dest_root = destination_dir.join(hostname);
         let share_paths = backups.get_backup_share_paths(hostname, backup.id).await;
         let host_dir = ConfinedDir::open(destination_dir, hostname)
-            .wrap_err_with(|| format!("Cannot use {dest_root:?} as an archive directory"))?
-            .map(Arc::new);
+            .wrap_err_with(|| format!("Cannot use {dest_root:?} as an archive directory"))?;
 
         for share in &share_paths {
             let backup_manifest = backups.get_manifest(hostname, backup.id, share);
             let archive_manifest = archive_manifest(&dest_root, share);
-            let plan = MirrorPlan::inspect(
-                &backup_manifest,
-                share,
-                &share_paths,
-                host_dir.clone(),
-                &CancellationToken::new(),
-            )
-            .await?;
-            let index = load_archive_manifest(host_dir.as_deref(), &archive_manifest).await?;
+            let never_cancelled = CancellationToken::new();
+            let plan =
+                MirrorPlan::read(&backup_manifest, share, &share_paths, &never_cancelled).await;
+            let index = load_archive_manifest(host_dir.as_ref(), &archive_manifest).await?;
 
-            let changes = compare_index_with_manifest(index, backup_manifest, |entry| {
-                plan.is_outdated(entry)
-            });
+            let changes = compare_index_with_manifest(index, backup_manifest, |_| false);
             pin_mut!(changes);
             while let Some(change) = changes.next().await {
                 let checked = match change.entry_type {

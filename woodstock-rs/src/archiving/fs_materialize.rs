@@ -163,7 +163,12 @@ pub fn set_permissions(entry: &FileManifest, root: &ConfinedDir, path: &Path) ->
     };
     match root.set_mode(path, mode) {
         // A device that could not be created is not there either.
-        Err(err) if err.kind() == ErrorKind::NotFound && entry.is_regular_file() => Err(err.into()),
+        Err(err)
+            if matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory)
+                && entry.is_regular_file() =>
+        {
+            Err(err.into())
+        }
         Err(err) => {
             warn!("Failed to set permissions on {path:?}: {err}");
             Ok(())

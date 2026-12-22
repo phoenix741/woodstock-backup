@@ -59,7 +59,7 @@ A share identifier is normalized before being used as an archive path component 
 
 ### `dir` — `woodstock-rs/src/archiving/dir_sync.rs`
 
-An **incremental** plain-directory mirror at `<destination>/<hostname>/<share>/...`. Each share keeps an *archive manifest* at `<destination>/<hostname>/<mangled-share>.manifest`, recording the state last successfully synced there. A run applies the differences between that manifest and the one of the backup, plus what the disk lacks — no full re-copy. Same share-prefix normalization and empty-target-symlink handling as tar-family, above.
+An **incremental** plain-directory mirror at `<destination>/<hostname>/<share>/...`. Each share keeps an *archive manifest* at `<destination>/<hostname>/<mangled-share>.manifest`, recording the state last successfully synced there. A run applies the differences between that manifest and the one of the backup — no full re-copy. Same share-prefix normalization and empty-target-symlink handling as tar-family, above.
 
 The `dir` format restores file type, permission bits, xattrs and ACLs (`woodstock-rs/src/archiving/fs_materialize.rs`) — no ownership. It targets disaster-recovery-by-hand off a USB/NAS mount, not a bit-for-bit production restore.
 
@@ -74,21 +74,21 @@ The two manifests are compared by `woodstock-rs/src/manifest/diff.rs`, also used
 
 When only the permissions differ, they are applied without reading the pool, and the entry counts for 0 bytes in the progress. A change of extended attributes or ACLs alone is not detected.
 
-#### Repair
+#### The archive manifest is trusted
 
-The archive manifest can be wrong about the disk: older versions recorded changes that they did not apply, and the media is not under Woodstock's control. Before writing, each run compares the **directories and links** of the backup with the disk (`woodstock-rs/src/archiving/mirror_plan.rs`). It reads neither the pool nor the content of the files: one `lstat`-like call per directory, one more read per link. The regular files are not checked, nor are the permissions.
+A run does not compare the mirror with the disk. What something else than a run changed in the mirror (a file edited or deleted by hand, a damaged media) is not detected, and is only written again when the source changes. To start over, delete `<destination>/<hostname>`: the next run copies everything.
 
-A directory that is missing or replaced by something else, or a link with another target, is written again with everything below it, and counted as `Modify`. The archive manifest is first saved without these entries, so that an interrupted repair is taken up by the next run.
+**Archives of an older version**: they did not apply the changes of type or of link target, but recorded them as done. Such an archive is not repaired, and has to be deleted once.
 
 #### Order of the changes
 
-1. The directories whose place is taken by something else are put in place, parents first. The missing ones are created by the first lane that needs them.
+1. The directories whose place is taken by something else, according to the archive manifest, are put in place, parents first (`woodstock-rs/src/archiving/mirror_plan.rs`). The root of the share is looked up on the disk, since another share may have put something there. The missing ones are created by the first lane that needs them.
 2. The lanes apply the `Add`/`Modify`, in any order: an entry placed below anything else than a directory is refused, so none depends on another.
 3. The `Remove` are applied one by one. A directory replaced by a link has been removed with its content in step 2: the `Remove` of its former children find nothing, and do not go through the link.
 4. The permissions of the directories are applied, deepest first. The owner always keeps access to them.
 5. The archive manifest is atomically replaced, without the entries that failed, so that the next run retries only those. When the change or the removal of an entry failed, its old version is kept in the archive manifest as long as it is on the disk: it is removed once the entry leaves the backup.
 
-A run that is cancelled, fails or crashes before step 5 leaves the previous archive manifest, although a part of the changes is on the disk. The next run applies again those that the backup still has. If the backup has since come back to what the archive manifest says, they go unnoticed: a file added by the interrupted run stays there, a file that it changed or removed is not copied again. Only the directories and the links are compared with the disk.
+A run that is cancelled, fails or crashes before step 5 leaves the previous archive manifest, although a part of the changes is on the disk. The next run applies again those that the backup still has. If the backup has since come back to what the archive manifest says, they go unnoticed: what the interrupted run added stays there, what it changed or removed is not written again.
 
 #### Shares placed in one another
 

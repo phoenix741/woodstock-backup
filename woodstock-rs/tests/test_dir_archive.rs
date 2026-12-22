@@ -349,8 +349,8 @@ async fn the_destination_itself_may_be_a_link() {
     assert_eq!(tree(&disk.join(HOST).join("share")), expected);
 }
 
-/// A link found on the disk where the manifests both have a directory, as left by the
-/// versions that missed the change: on the parent, then on an intermediate parent.
+/// A link found on the disk where the manifests both have a directory: on the parent, then on
+/// an intermediate parent. What is below it fails, and nothing out of the archive changes.
 #[tokio::test]
 async fn nothing_goes_through_a_link_found_in_the_archive() {
     for planted in ["a", "a/b"] {
@@ -380,76 +380,85 @@ async fn nothing_goes_through_a_link_found_in_the_archive() {
             with_mode(old[4].clone(), 0o600),
             host.file("a/b/created", b"new").await,
         ];
-        host.archive_and_settle(new).await;
-
-        assert_eq!((tree(&outside), modes()), before, "link on {planted}");
-        let expected = [
-            "a d",
-            "a/b d",
-            "a/b/chmod f:chmod",
-            "a/b/created f:new",
-            "a/b/kept f:kept",
-        ];
-        assert_eq!(tree(&host.mirror()), expected, "link on {planted}");
+        let backup = host.backup(new).await;
+        for _ in 0..2 {
+            let output = host.sync(&backup).await;
+            assert_eq!(output.skipped, 2, "chmod and created, link on {planted}");
+            assert_eq!((tree(&outside), modes()), before, "link on {planted}");
+        }
+        let link = std::fs::read_link(host.mirror().join(planted)).unwrap();
+        assert_eq!(link, outside, "link on {planted}");
     }
 }
 
-/// The archive manifest is already up to date, the disk is not.
+/// The directory is in place, but the run could not copy its content.
 #[tokio::test]
-async fn an_archive_out_of_step_with_its_manifest_is_repaired_in_one_run() {
+async fn a_replacement_without_its_content_is_finished_by_the_next_run() {
     let host = Fixture::new();
-    let outside = host.outside();
-    let backup = host
-        .backup(vec![
-            dir("was-link"),
-            dir("was-link/deep"),
-            host.file("was-link/deep/file", b"content").await,
-            symlink("was-dir", "target"),
-            symlink("was-other-link", "new"),
-            dir("missing"),
-            host.file("missing/file", b"content").await,
-            host.file("untouched", b"content").await,
-        ])
+    host.archive_and_settle(vec![symlink("dir", "../missing")])
         .await;
-    host.sync(&backup).await;
-    let expected = tree(&host.mirror());
-
-    let mirror = host.mirror();
-    plant_link(&outside, &mirror.join("was-link"));
-    std::fs::remove_file(mirror.join("was-dir")).unwrap();
-    std::fs::create_dir_all(mirror.join("was-dir/sub")).unwrap();
-    plant_link(Path::new("old"), &mirror.join("was-other-link"));
-    std::fs::remove_dir_all(mirror.join("missing")).unwrap();
-
-    let planned = diff_host_dir_archive(&host.backups, HOST, &backup, &host.destination())
-        .await
-        .unwrap();
-    assert_eq!(planned.len(), 7, "a dry run announces the repair");
-
-    let output = host.sync(&backup).await;
-    assert_eq!(counts(&output), (0, 7, 0, 0));
-    assert_eq!(tree(&mirror), expected);
-    host.assert_outside_untouched();
-    assert_eq!(counts(&host.sync(&backup).await), (0, 0, 0, 0));
-}
-
-/// Interrupted between the replacement of the directory and the copy of its content.
-#[tokio::test]
-async fn an_interrupted_repair_is_finished_by_the_next_run() {
-    let host = Fixture::new();
     let file = host.file("dir/file", b"content").await;
     let backup = host.backup(vec![dir("dir"), file]).await;
-    host.sync(&backup).await;
-    plant_link(Path::new("missing"), &host.mirror().join("dir"));
 
-    // The content cannot be read, as if the run had died before copying it.
     let hidden = host.tmp.path().join("hidden-pool");
     std::fs::rename(host.pool_path(), &hidden).unwrap();
     assert_eq!(host.sync(&backup).await.skipped, 1);
     std::fs::rename(&hidden, host.pool_path()).unwrap();
 
-    assert_eq!(host.sync(&backup).await.skipped, 0);
+    assert_eq!(counts(&host.sync(&backup).await), (1, 0, 0, 0));
     assert_eq!(tree(&host.mirror()), ["dir d", "dir/file f:content"]);
+}
+
+/// The link cannot be replaced, and the manifest does not list the directory: the link must
+/// not be forgotten, or no later run would replace it.
+#[tokio::test]
+async fn a_link_that_could_not_be_replaced_is_replaced_by_a_later_run() {
+    // SAFETY: geteuid() takes no arguments and has no preconditions.
+    if unsafe { libc::geteuid() } == 0 {
+        return; // root ignores the permissions this test relies on
+    }
+    let host = Fixture::new();
+    host.archive_and_settle(vec![dir("a"), symlink("a/b", "../missing")])
+        .await;
+    let file = host.file("a/b/file", b"content").await;
+    let backup = host.backup(vec![dir("a"), file]).await;
+
+    let parent = host.mirror().join("a");
+    std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o500)).unwrap();
+    assert_eq!(host.sync(&backup).await.skipped, 1);
+    std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    assert_eq!(counts(&host.sync(&backup).await), (1, 0, 0, 0));
+    assert_eq!(tree(&host.mirror()), ["a d", "a/b d", "a/b/file f:content"]);
+    assert_eq!(counts(&host.sync(&backup).await), (0, 0, 0, 0));
+}
+
+/// `/` was archived with a link at `home`, before `/home` became a share.
+#[tokio::test]
+async fn a_new_share_replaces_the_link_that_another_one_had_at_its_root() {
+    for order in [["/", "/home"], ["/home", "/"]] {
+        let host = Fixture::new();
+        let backup = host
+            .backup_shares(vec![("/", vec![symlink("home", host.outside())])])
+            .await;
+        assert_eq!(host.sync(&backup).await.skipped, 0);
+
+        let mut shares = Vec::new();
+        for share in order {
+            let entries = match share {
+                "/" => vec![dir("etc")],
+                _ => vec![host.file("file", b"content").await],
+            };
+            shares.push((share, entries));
+        }
+        let backup = host.backup_shares(shares).await;
+
+        assert_eq!(host.sync(&backup).await.skipped, 0, "{order:?}");
+        host.assert_outside_untouched();
+        let home = host.destination().join(HOST).join("home");
+        assert_eq!(tree(&home), ["file f:content"], "{order:?}");
+        assert_eq!(counts(&host.sync(&backup).await), (0, 0, 0, 0), "{order:?}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
