@@ -1,7 +1,7 @@
 //! Exclusive access to what an archive run writes: one host in one destination.
 
 use std::future::Future;
-use std::path::{Component, Path, PathBuf};
+use std::path::Path;
 use std::time::Duration;
 
 use eyre::{eyre, Result, WrapErr};
@@ -9,7 +9,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
 use crate::utils::lock_redis::{ArchiveLockOperation, LockOperation, PoolLockRedis, LOCK_TTL};
-use crate::utils::path::mangle_path;
+use crate::utils::path::{mangle_path, physical_path};
 
 /// Runs `write` while holding the exclusive lock on (`destination`, `hostname`), whatever
 /// the profile, the format or the process (`job_worker`, `ws_console`) doing the writing.
@@ -38,9 +38,10 @@ where
     F: FnOnce(CancellationToken) -> Fut,
     Fut: Future<Output = Result<T>>,
 {
+    // Two spellings of one directory must share a lock.
     let resource = format!(
         "archive-destination:{}:{hostname}",
-        mangle_path(resolve_destination(destination).await)
+        mangle_path(physical_path(destination).await)
     );
     let lock = PoolLockRedis::new(
         redis_url,
@@ -90,35 +91,13 @@ where
     result
 }
 
-/// The physical path behind `destination`, so that two spellings of one directory (trailing
-/// slash, `.`, `..`, symlink) share a lock. The part that does not exist yet is kept as
-/// written: the first run of a profile creates its destination.
-async fn resolve_destination(destination: &Path) -> PathBuf {
-    let absolute = std::path::absolute(destination).unwrap_or_else(|_| destination.to_path_buf());
-    let mut resolved = PathBuf::new();
-    for component in absolute.components() {
-        match component {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                resolved.pop();
-            }
-            component => {
-                resolved.push(component);
-                if let Ok(physical) = tokio::fs::canonicalize(&resolved).await {
-                    resolved = physical;
-                }
-            }
-        }
-    }
-    resolved
-}
-
 /// These tests need a Valkey/Redis server (`REDIS_HOST`).
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::config::RedisConfiguration;
     use redis::AsyncCommands;
+    use std::path::PathBuf;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
     use tokio::sync::{oneshot, Barrier};
