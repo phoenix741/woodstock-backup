@@ -67,7 +67,7 @@ The `dir` format restores file type, permission bits, xattrs and ACLs (`woodstoc
 
 The two manifests are compared by `woodstock-rs/src/manifest/diff.rs`, also used by `ws_console compare` and `ws_console archive diff`. An entry present on both sides is a `Modify` if one of these differs:
 
-* its content (hash, or size and modification time when a hash is missing);
+* its content, by the hash of the file alone;
 * its type;
 * the target of a link, byte for byte;
 * its permission bits, except for links and when either side comes from Windows, whose mode is not made of permission bits.
@@ -86,7 +86,15 @@ A directory that is missing or replaced by something else, or a link with anothe
 2. The lanes apply the `Add`/`Modify`, in any order: an entry placed below anything else than a directory is refused, so none depends on another.
 3. The `Remove` are applied one by one. A directory replaced by a link has been removed with its content in step 2: the `Remove` of its former children find nothing, and do not go through the link.
 4. The permissions of the directories are applied, deepest first. The owner always keeps access to them.
-5. The archive manifest is atomically replaced, without the entries that failed, so that the next run retries only those. A cancelled run does not replace it.
+5. The archive manifest is atomically replaced, without the entries that failed, so that the next run retries only those. When the change or the removal of an entry failed, its old version is kept in the archive manifest as long as it is on the disk: it is removed once the entry leaves the backup.
+
+A run that is cancelled, fails or crashes before step 5 leaves the previous archive manifest, although a part of the changes is on the disk. The next run applies again those that the backup still has. If the backup has since come back to what the archive manifest says, they go unnoticed: a file added by the interrupted run stays there, a file that it changed or removed is not copied again. Only the directories and the links are compared with the disk.
+
+#### Shares placed in one another
+
+With the shares `/` and `/home`, both are written in the same tree. `/` never removes anything at or below the root of `/home`, which removes its own files. So when `/home` stops being a part of `/` to become a share of its own, its files stay in place.
+
+A file of `/home` that left the source between the last archive made through `/` and the first one of the new share is known by neither of them: it stays in the mirror and has to be deleted by hand.
 
 ### Confinement
 

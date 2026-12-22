@@ -445,8 +445,7 @@ async fn aggregate_materialize_results(
 /// Returns an error if a manifest cannot be read or written, or if
 /// `<destination_dir>/<hostname>` is not a directory (`destination_dir` itself
 /// may be a link). On error, the archive manifest of the
-/// share being processed does not claim anything that is not on the disk, so
-/// the next run re-diffs from a known-good state rather than a half-applied one.
+/// share being processed is not replaced (see the limit below).
 ///
 /// Without an `Err`, a share whose entries were all applied gets its
 /// archive manifest fully replaced by `backup_manifest`. If some entries were
@@ -459,6 +458,15 @@ async fn aggregate_materialize_results(
 /// stops consuming the diff stream immediately on cancel, so entries further
 /// down it were never even looked at, and there's no way to tell which of
 /// `backup_manifest`'s entries those were.
+///
+/// # Limit
+/// After a cancel, an error or a crash, the share keeps its previous archive
+/// manifest although a part of the changes is already on the disk. The next run
+/// applies them again if the backup still has them. It does not see what the
+/// interrupted run wrote or removed if the backup has since come back to what the
+/// archive manifest says: a file that was added, then left the backup, stays; one that was
+/// changed or removed, then came back as it was, is not copied again. Only the
+/// directories and the links are compared with the disk.
 pub async fn sync_host_dir_archive(
     backups: &Backups,
     pool_path: &Path,
