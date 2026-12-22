@@ -7,7 +7,7 @@ use tracing::{error, info};
 use woodstock::archiving::{
     dir_sync::{diff_host_dir_archive, sync_host_dir_archive},
     tar_writer::{archive_path_for, checksum_path_for, sha256_hex_of_file, write_host_tar_archive},
-    ArchiveRunStatus,
+    with_destination_lock, ArchiveRunStatus,
 };
 use woodstock::config::{ArchiveFormat, ArchivingConfig};
 use woodstock::EntryType;
@@ -142,7 +142,7 @@ pub async fn run_archive_profile(
         // export across many hosts should keep going on the ones it can still reach, same as
         // the scheduled equivalent (`handle_archive_run`), instead of a single problem host
         // silently aborting every host after it with no indication the rest were skipped.
-        let host_result: Result<()> = async {
+        let write = |write_token| async {
             match profile.format {
                 ArchiveFormat::Tar(_)
                 | ArchiveFormat::TarGz(_)
@@ -156,7 +156,7 @@ pub async fn run_archive_profile(
                         &profile.destination,
                         profile.format,
                         None,
-                        cancel_token.clone(),
+                        write_token,
                     )
                     .await
                     .wrap_err_with(|| format!("Failed to archive host '{hostname}'"))?;
@@ -174,7 +174,7 @@ pub async fn run_archive_profile(
                         &backup,
                         &profile.destination,
                         None,
-                        cancel_token.clone(),
+                        write_token,
                     )
                     .await
                     .wrap_err_with(|| format!("Failed to sync host '{hostname}'"))?;
@@ -198,7 +198,15 @@ pub async fn run_archive_profile(
                 }
             }
             Ok(())
-        }
+        };
+        // Same lock as `job_worker`: a scheduled run may be writing there right now.
+        let host_result: Result<()> = with_destination_lock(
+            &state.config.redis_url(),
+            &profile.destination,
+            &hostname,
+            &cancel_token,
+            write,
+        )
         .await;
 
         if let Err(err) = host_result {
@@ -285,4 +293,102 @@ pub async fn diff_archive_profile(
     }
 
     Ok(())
+}
+
+/// These tests need a Valkey/Redis server (`REDIS_HOST`).
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::Local;
+    use std::{path::Path, sync::Arc};
+    use tokio_util::sync::CancellationToken;
+    use woodstock::config::{Backup, BackupStatus, Backups, Configuration, Hosts, Scheduler};
+
+    fn completed_backup() -> Backup {
+        Backup {
+            id: uuid::Uuid::now_v7(),
+            number: 1,
+            status: BackupStatus::Completed,
+            start_date: Local::now(),
+            end_date: Some(Local::now()),
+            error_count: 0,
+            error_message: None,
+            file_count: 0,
+            new_file_count: 0,
+            removed_file_count: 0,
+            modified_file_count: 0,
+            existing_file_count: 0,
+            file_size: 0,
+            new_file_size: 0,
+            modified_file_size: 0,
+            existing_file_size: 0,
+            compressed_file_size: 0,
+            new_compressed_file_size: 0,
+            modified_compressed_file_size: 0,
+            existing_compressed_file_size: 0,
+            speed: 0.0,
+            agent_version: None,
+        }
+    }
+
+    async fn state_with_one_backup(root: &Path, hostname: &str) -> CliServiceState {
+        let config = Arc::new(Configuration::from_backup_path(root.to_path_buf()));
+        let scheduler = Arc::new(Scheduler::new(config.clone()));
+        let state = CliServiceState {
+            hosts: Arc::new(Hosts::new(config.clone(), scheduler)),
+            backups: Arc::new(Backups::new(config.clone())),
+            resolver: None,
+            config,
+        };
+
+        let config_path = &state.config.path.config_path;
+        tokio::fs::create_dir_all(config_path).await.unwrap();
+        let profile = format!(
+            "- name: manual\n  hostSelection: {{ mode: all }}\n  scheduleCron: \"0 0 3 * * * *\"\n  \
+             destination: {}/archive\n  format: {{ type: tar }}\n",
+            root.display()
+        );
+        tokio::fs::write(&state.config.path.config_path_archiving, profile)
+            .await
+            .unwrap();
+
+        state
+            .backups
+            .add_or_replace_backup(hostname, &completed_backup())
+            .await
+            .unwrap();
+        state
+    }
+
+    #[tokio::test]
+    async fn a_manual_run_does_not_write_where_another_run_is_writing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let hostname = tmp.path().file_name().unwrap().to_string_lossy();
+        let state = state_with_one_backup(tmp.path(), &hostname).await;
+
+        let destination = tmp.path().join("archive");
+        let archive = destination.join(format!("{hostname}.tar"));
+
+        with_destination_lock(
+            &state.config.redis_url(),
+            &destination,
+            &hostname,
+            &CancellationToken::new(),
+            |_| async {
+                let error = run_archive_profile(&state, "manual", Some(&hostname))
+                    .await
+                    .unwrap_err();
+                assert!(error.to_string().contains(&*hostname), "{error}");
+                assert!(!archive.exists());
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+
+        run_archive_profile(&state, "manual", Some(&hostname))
+            .await
+            .unwrap();
+        assert!(archive.exists());
+    }
 }

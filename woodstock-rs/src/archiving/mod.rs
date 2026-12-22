@@ -6,13 +6,16 @@
 //! incremental directory mirror.
 //!
 //! See [`tar_writer`] for the tar/tar.gz/tar.xz writer, and [`dir_sync`] for
-//! the incremental directory-mirror writer.
+//! the incremental directory-mirror writer. Every writer runs under
+//! [`with_destination_lock`].
 
+pub mod destination_lock;
 pub mod dir_sync;
 pub mod fs_materialize;
 pub mod state;
 pub mod tar_writer;
 
+pub use destination_lock::with_destination_lock;
 pub use state::{ArchiveHostExecutionState, ArchiveHostState, ArchiveState};
 pub use tar_writer::ArchiveProgressCounters;
 

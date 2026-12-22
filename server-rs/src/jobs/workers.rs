@@ -19,8 +19,8 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn, Instrument};
 use woodstock::archiving::{
-    ArchiveHostExecutionState, ArchiveHostState, ArchiveProgressCounters, ArchiveRunStatus,
-    ArchiveState,
+    with_destination_lock, ArchiveHostExecutionState, ArchiveHostState, ArchiveProgressCounters,
+    ArchiveRunStatus, ArchiveState,
 };
 use woodstock::config::{Context, DEFAULT_CHANNEL_BUFFER_SIZE};
 use woodstock::events::{create_event_archive_end, create_event_archive_start};
@@ -1150,29 +1150,31 @@ impl JobExecutors {
             run_state.host_states[index].execution_state = ArchiveHostExecutionState::InProgress;
             self.publish_archive_progress(&task_id, &run_state).await;
 
-            // Shared lock: reading a host's backups to export them must not
-            // run concurrently with a Backup/Restore/Remove (exclusive) on
-            // the same host, but multiple archive profiles reading the same
-            // host may.
-            let lock_result = PoolLockRedis::new(
-                &redis_url,
-                &hostname,
-                LockOperation::Host(HostLockOperation::Archive),
-            )
-            .await;
-            let lock = match lock_result {
-                Ok(pool_lock) => {
-                    pool_lock
-                        .try_lock_shared_wait(std::time::Duration::from_secs(LOCK_TTL))
-                        .await
-                }
-                Err(e) => Err(e),
-            };
-
             let (host_start_bytes, host_start_files) = counters.snapshot();
 
-            let host_result: Result<Option<u64>> = match lock {
-                Ok(Some(_lock)) => {
+            // Destination lock first, host lock second — see `with_destination_lock`.
+            let host_result: Result<Option<u64>> = with_destination_lock(
+                &redis_url,
+                &profile.destination,
+                &hostname,
+                &cancel_token,
+                |write_token| async {
+                    // Shared lock: reading a host's backups to export them must not
+                    // run concurrently with a Backup/Restore/Remove (exclusive) on
+                    // the same host, but multiple archive profiles reading the same
+                    // host may.
+                    let _host_lock = PoolLockRedis::new(
+                        &redis_url,
+                        &hostname,
+                        LockOperation::Host(HostLockOperation::Archive),
+                    )
+                    .await?
+                    .try_lock_shared_wait(std::time::Duration::from_secs(LOCK_TTL))
+                    .await?
+                    .ok_or_else(|| {
+                        eyre!("could not acquire the shared host lock after {LOCK_TTL}s")
+                    })?;
+
                     let ticker = self.spawn_archive_progress_ticker(
                         &task_id,
                         run_state.clone(),
@@ -1189,21 +1191,14 @@ impl JobExecutors {
                             &hostname,
                             &backup,
                             &counters,
-                            cancel_token.clone(),
+                            write_token,
                         )
                         .await;
                     ticker.abort();
                     result
-                }
-                Ok(None) => {
-                    warn!(
-                        "[{}] Skip archive for host {}: could not acquire shared lock after {}s",
-                        task_id, hostname, LOCK_TTL
-                    );
-                    Err(eyre!("could not acquire shared lock"))
-                }
-                Err(e) => Err(e),
-            };
+                },
+            )
+            .await;
 
             let (total_bytes, total_files) = counters.snapshot();
             run_state.hosts_done += 1;

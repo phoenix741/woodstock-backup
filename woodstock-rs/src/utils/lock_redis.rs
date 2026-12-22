@@ -24,6 +24,7 @@ pub enum LockType {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LockOperation {
     Host(HostLockOperation),
+    Archive(ArchiveLockOperation),
     Pool(PoolLockOperation),
     Events,
     File(FileLockOperation),
@@ -38,6 +39,11 @@ pub enum HostLockOperation {
     Restore,
     Remove,
     Archive,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ArchiveLockOperation {
+    WriteDestination,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -74,6 +80,14 @@ impl HostLockOperation {
             Self::Restore => "restore",
             Self::Remove => "remove",
             Self::Archive => "archive",
+        }
+    }
+}
+
+impl ArchiveLockOperation {
+    fn as_str(&self) -> &'static str {
+        match self {
+            Self::WriteDestination => "archive_write_destination",
         }
     }
 }
@@ -121,6 +135,7 @@ impl LockOperation {
     pub fn as_str(&self) -> &str {
         match self {
             Self::Host(operation) => operation.as_str(),
+            Self::Archive(operation) => operation.as_str(),
             Self::Pool(operation) => operation.as_str(),
             Self::Events => "events",
             Self::File(operation) => operation.as_str(),
@@ -144,6 +159,7 @@ impl From<&str> for LockOperation {
             "restore" => Self::Host(HostLockOperation::Restore),
             "remove" => Self::Host(HostLockOperation::Remove),
             "archive" => Self::Host(HostLockOperation::Archive),
+            "archive_write_destination" => Self::Archive(ArchiveLockOperation::WriteDestination),
             "save_backup" => Self::Pool(PoolLockOperation::SaveBackup),
             "fsck" => Self::Pool(PoolLockOperation::Fsck),
             "execute_cleaning" => Self::Pool(PoolLockOperation::ExecuteCleaning),
