@@ -72,11 +72,6 @@ pub fn create_symlink<P: AsRef<Path>>(path: P, target: P) -> Result<()> {
 /// function's outcome — skipping here only means the destination keeps
 /// whatever default permissions its creation left it with.
 ///
-/// Takes a plain `mode` rather than a `&FileManifest` since some callers
-/// (e.g. `dir_sync`'s deferred, bottom-up directory-permission pass) only
-/// have a possibly-adjusted mode value on hand at the point they call this,
-/// not the original manifest entry.
-///
 /// Sets permissions by path (`chmod`), not by opening the file first: a
 /// real FIFO/device node has no counterpart to pair with, so opening it
 /// (even read-only) would block indefinitely waiting for one — `chmod`
@@ -86,11 +81,9 @@ pub fn create_symlink<P: AsRef<Path>>(path: P, target: P) -> Result<()> {
 /// Returns an error if `path` does not exist or its permissions cannot be
 /// set.
 pub fn restore_permissions<P: AsRef<Path>>(path: P, mode: u32, source_os: SourceOs) -> Result<()> {
-    if source_os == SourceOs::Windows {
-        return Ok(());
+    if let Some(mode) = super::permission_bits(mode, source_os) {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))?;
     }
-
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode & 0o777))?;
 
     Ok(())
 }

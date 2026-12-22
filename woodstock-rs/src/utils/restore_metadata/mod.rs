@@ -15,6 +15,15 @@
 //! Ownership (uid/gid) and timestamps are restored by neither side today and
 //! remain out of scope here.
 
+use crate::SourceOs;
+
+/// The permission bits carried by a captured `mode`, file type bits left out, or `None` when
+/// it comes from Windows: `mode` is then a raw `FILE_ATTRIBUTE_*` bitmask.
+#[must_use]
+pub fn permission_bits(mode: u32, source_os: SourceOs) -> Option<u32> {
+    (source_os != SourceOs::Windows).then_some(mode & 0o777)
+}
+
 /// Access Control Lists (ACL) handling submodule.
 pub mod acl;
 
