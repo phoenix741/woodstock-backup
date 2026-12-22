@@ -20,6 +20,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, RwLock};
+use std::time::{Duration, Instant};
 use tracing::field::{Field, Visit};
 use tracing::span::{Attributes, Id};
 use tracing::{Event, Level, Subscriber};
@@ -100,33 +101,65 @@ fn format_event(event: &Event<'_>) -> String {
 // Entrée de log par span (deux writers : full et error)
 // ---------------------------------------------------------------------------
 
+/// Retard maximal d'un fichier de log sur le job, tant que celui-ci écrit.
+const FLUSH_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Un fichier de log, lisible pendant l'exécution du job : son tampon est vidé après chaque
+/// WARN ou ERROR, et sinon à la première ligne écrite plus de [`FLUSH_INTERVAL`] après le
+/// dernier vidage.
+struct LogWriter {
+    writer: BufWriter<File>,
+    last_flush: Instant,
+}
+
+impl LogWriter {
+    fn new(file: File) -> Self {
+        Self {
+            writer: BufWriter::new(file),
+            last_flush: Instant::now(),
+        }
+    }
+
+    fn write_line(&mut self, line: &[u8], is_problem: bool) {
+        let _ = self.writer.write_all(line);
+        if is_problem || self.last_flush.elapsed() > FLUSH_INTERVAL {
+            self.flush();
+        }
+    }
+
+    fn flush(&mut self) {
+        let _ = self.writer.flush();
+        self.last_flush = Instant::now();
+    }
+}
+
 struct SpanLogEntry {
-    writer_full: Mutex<BufWriter<File>>,
-    writer_error: Mutex<BufWriter<File>>,
+    writer_full: Mutex<LogWriter>,
+    writer_error: Mutex<LogWriter>,
 }
 
 impl SpanLogEntry {
     fn write(&self, event: &Event<'_>) {
         let line = format_event(event);
         let bytes = line.as_bytes();
+        let is_problem = *event.metadata().level() <= Level::WARN;
 
         if let Ok(mut w) = self.writer_full.lock() {
-            let _ = w.write_all(bytes);
+            w.write_line(bytes, is_problem);
         }
         // WARN et ERROR vont aussi dans le fichier erreur
-        if *event.metadata().level() <= Level::WARN {
+        if is_problem {
             if let Ok(mut w) = self.writer_error.lock() {
-                let _ = w.write_all(bytes);
+                w.write_line(bytes, is_problem);
             }
         }
     }
 
     fn flush(&self) {
-        if let Ok(mut w) = self.writer_full.lock() {
-            let _ = w.flush();
-        }
-        if let Ok(mut w) = self.writer_error.lock() {
-            let _ = w.flush();
+        for writer in [&self.writer_full, &self.writer_error] {
+            if let Ok(mut w) = writer.lock() {
+                w.flush();
+            }
         }
     }
 }
@@ -178,8 +211,8 @@ impl JobLogLayer {
             .append(true)
             .open(path_error)?;
         Ok(SpanLogEntry {
-            writer_full: Mutex::new(BufWriter::new(file_full)),
-            writer_error: Mutex::new(BufWriter::new(file_error)),
+            writer_full: Mutex::new(LogWriter::new(file_full)),
+            writer_error: Mutex::new(LogWriter::new(file_error)),
         })
     }
 }
@@ -284,7 +317,10 @@ where
 mod tests {
     use super::JobLogLayer;
     use std::fs;
+    use std::time::Duration;
     use tempfile::tempdir;
+    use tracing::{error, info, info_span, warn};
+    use tracing_subscriber::layer::SubscriberExt;
 
     #[test]
     fn open_entry_appends_existing_logs() {
@@ -308,5 +344,46 @@ mod tests {
 
         assert_eq!(full_content, "first crash\n");
         assert_eq!(error_content, "first error\n");
+    }
+
+    /// Runs `job` in the span of an archive job. It receives what the complete log and the log
+    /// of the errors contain at the moment of the call.
+    fn in_archive_job(job: impl FnOnce(&dyn Fn() -> [String; 2])) {
+        let root = tempdir().expect("create tempdir");
+        let jobs_path = root.path().join("jobs");
+        let layer =
+            JobLogLayer::new(root.path().join("hosts"), jobs_path.clone()).expect("create layer");
+        let read = || {
+            ["archive-1.log", "archive-1-error.log"]
+                .map(|name| fs::read_to_string(jobs_path.join(name)).expect("read log"))
+        };
+        tracing::subscriber::with_default(tracing_subscriber::registry().with(layer), || {
+            info_span!("job", job_type = "archive", task_id = "1").in_scope(|| job(&read));
+        });
+    }
+
+    #[test]
+    fn a_problem_can_be_read_while_the_job_is_running() {
+        in_archive_job(|logs| {
+            info!("started");
+            error!("host failed");
+            let [full, errors] = logs();
+            assert!(full.contains("started") && full.contains("host failed"));
+            assert!(errors.contains("host failed") && !errors.contains("started"));
+
+            warn!("entry skipped");
+            assert!(logs().iter().all(|log| log.contains("entry skipped")));
+        });
+    }
+
+    #[test]
+    fn the_complete_log_follows_a_job_without_problem() {
+        in_archive_job(|logs| {
+            info!("first host");
+            std::thread::sleep(Duration::from_millis(1_100));
+            info!("second host");
+            let [full, _] = logs();
+            assert!(full.contains("first host") && full.contains("second host"));
+        });
     }
 }
