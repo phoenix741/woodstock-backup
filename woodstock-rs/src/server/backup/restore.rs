@@ -14,12 +14,64 @@ use crate::{
     config::{Backups, Configuration, Context, BUFFER_SIZE, DEFAULT_CHANNEL_BUFFER_SIZE},
     event::Information,
     events::append_events,
+    manifest::{Manifest, ManifestGuard},
     restore_file_request,
     server::progression::BackupProgression,
     utils::path::{path_to_vec, vec_to_path},
-    Event, EventBackupInformation, EventSource, EventStatus, EventStep, EventType,
+    Event, EventBackupInformation, EventSource, EventStatus, EventStep, EventType, FileManifest,
     RestoreFileRequest,
 };
+
+/// Whether `path` is one of a Windows host, such as `C:` or `D:\\data`.
+fn is_windows_path(path: &str) -> bool {
+    path.contains('\\')
+        || matches!(path.as_bytes(), [drive, b':', ..] if drive.is_ascii_alphabetic())
+}
+
+/// Sends `entry` to the agent, with its content if it is a file. Returns `false` if the
+/// agent is no longer listening.
+async fn send_entry(
+    tx: &mpsc::Sender<RestoreFileRequest>,
+    entry: &FileManifest,
+    pool_path: &Path,
+) -> bool {
+    info!("Restore file: {:?}", entry.path());
+
+    let request = restore_file_request::Request::Manifest(entry.clone());
+    if !send_request(tx, request).await {
+        return false;
+    }
+
+    if entry.is_regular_file() {
+        let reader = entry.open_from_pool(pool_path);
+        pin_mut!(reader);
+
+        let mut buffer = vec![0; BUFFER_SIZE];
+        while let Ok(size) = reader.read(&mut buffer).await {
+            if size == 0 {
+                break;
+            }
+            let request = restore_file_request::Request::Chunk(buffer[..size].to_vec());
+            if !send_request(tx, request).await {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+async fn send_request(
+    tx: &mpsc::Sender<RestoreFileRequest>,
+    request: restore_file_request::Request,
+) -> bool {
+    let request = RestoreFileRequest {
+        request: Some(request),
+    };
+    tx.send(request)
+        .await
+        .inspect_err(|err| error!("Failed to send restore request: {err}"))
+        .is_ok()
+}
 
 pub struct BackupRestore<Clt: Client> {
     /// The unique identifier for the restore operation.
@@ -34,6 +86,9 @@ pub struct BackupRestore<Clt: Client> {
     progress_max: Arc<Mutex<HashMap<String, u64>>>,
     /// The progression state of the restore operation.
     progression: Arc<Mutex<BackupProgression>>,
+    /// Knows the links of the shares restored so far: they are all restored in the same
+    /// directory, so the link of one matters to the others.
+    guard: Mutex<ManifestGuard>,
     /// The source of events for the restore operation.
     source: EventSource,
 
@@ -87,6 +142,7 @@ impl<Clt: Client> BackupRestore<Clt> {
             backup_id,
             progress_max: Arc::new(Mutex::new(HashMap::new())),
             progression: Arc::new(Mutex::new(BackupProgression::default())),
+            guard: Mutex::new(ManifestGuard::new([Path::new("")])),
             source: ctxt.source,
             config,
             backups,
@@ -190,6 +246,10 @@ impl<Clt: Client> BackupRestore<Clt> {
 
     /// Restores files for a specific share to a destination directory.
     ///
+    /// The entries whose path leaves `destination_directory`, by itself or through a link
+    /// of the backup, are logged and not restored. The links that the machine has and the
+    /// backup does not know are followed.
+    ///
     /// # Arguments
     /// * `share` - The share to restore.
     /// * `destination_directory` - The directory to restore files to.
@@ -235,6 +295,10 @@ impl<Clt: Client> BackupRestore<Clt> {
         let local_progression = Arc::new(Mutex::new(local_progression));
         let progression = local_progression.clone();
 
+        let guard = self
+            .guard_for(&manifest, share, &destination_directory)
+            .await;
+
         let (tx, rx) = tokio::sync::mpsc::channel(DEFAULT_CHANNEL_BUFFER_SIZE);
         let cancel_token = self.cancel_token.clone();
         let share_owned = share.to_string();
@@ -259,46 +323,14 @@ impl<Clt: Client> BackupRestore<Clt> {
                         continue;
                     }
 
-                    // If continue then prefix the path with the destination directory
-                    let destination = destination_directory.join(path);
-
-                    entry.path = path_to_vec(&destination);
-
-                    info!("Restore file: {:?}", entry.path());
-
-                    // Send it to the client for restoration by creating a stream
-                    if let Err(err) = tx
-                        .send(RestoreFileRequest {
-                            request: Some(restore_file_request::Request::Manifest(entry.clone())),
-                        })
-                        .await
-                    {
-                        error!("Failed to send restore request: {}", err);
-                        break;
-                    }
-
-                    if entry.is_regular_file() {
-                        let reader = entry.open_from_pool(&pool_path);
-                        pin_mut!(reader);
-
-                        let mut buffer = vec![0; BUFFER_SIZE];
-                        while let Ok(size) = reader.read(&mut buffer).await {
-                            if size == 0 {
-                                break;
-                            }
-
-                            if let Err(err) = tx
-                                .send(RestoreFileRequest {
-                                    request: Some(restore_file_request::Request::Chunk(
-                                        buffer[..size].to_vec(),
-                                    )),
-                                })
-                                .await
-                            {
-                                error!("Failed to send restore request: {}", err);
+                    match guard.check(Path::new(""), &entry) {
+                        Ok(relative) => {
+                            entry.path = path_to_vec(destination_directory.join(relative));
+                            if !send_entry(&tx, &entry, &pool_path).await {
                                 break;
                             }
                         }
+                        Err(err) => error!("Skipping {path:?} in restore: {err}"),
                     }
 
                     {
@@ -352,6 +384,32 @@ impl<Clt: Client> BackupRestore<Clt> {
         }
 
         Ok(())
+    }
+
+    /// Adds the links of `manifest` to the ones already known, and returns the result.
+    ///
+    /// All of them count, selected or not: another restore may have put them in place.
+    async fn guard_for(
+        &self,
+        manifest: &Manifest,
+        share: &str,
+        destination_directory: &Path,
+    ) -> ManifestGuard {
+        let windows_names =
+            is_windows_path(share) || is_windows_path(&destination_directory.to_string_lossy());
+
+        let mut guard = self.guard.lock().await;
+        *guard = std::mem::take(&mut *guard).with_windows_names(windows_names);
+
+        let entries = manifest.read_manifest_entries();
+        pin_mut!(entries);
+        while let Some(entry) = entries.next().await {
+            if self.cancel_token.is_cancelled() {
+                break; // nothing more will be sent
+            }
+            guard.register(Path::new(""), &entry);
+        }
+        guard.clone()
     }
 
     /// Closes the restoration process.
