@@ -12,12 +12,17 @@
 pub mod confined_dir;
 pub mod destination_lock;
 pub mod dir_sync;
+pub mod failure;
 pub mod fs_materialize;
+mod host;
 mod mirror_layout;
+mod pool_content;
 pub mod state;
 pub mod tar_writer;
 
 pub use destination_lock::with_destination_lock;
+pub use failure::SkippedEntries;
+pub use host::{archive_host, HostArchiveOutput};
 pub use state::{ArchiveHostExecutionState, ArchiveHostState, ArchiveState};
 pub use tar_writer::ArchiveProgressCounters;
 

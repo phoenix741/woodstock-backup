@@ -42,8 +42,8 @@ use crate::{
     proto::{ProtobufReader, ProtobufWriter, UnCompressedWriter},
     utils::lock_redis::{LockOperation, PoolLockRedis},
     woodstock::event::Information,
-    Event, EventArchiveInformation, EventBackupInformation, EventSource, EventStatus, EventStep,
-    EventType,
+    ArchiveHostFailure, Event, EventArchiveInformation, EventBackupInformation, EventSource,
+    EventStatus, EventStep, EventType,
 };
 
 /// Appends one or more events to the event log for the current day.
@@ -302,6 +302,7 @@ pub async fn create_event_backup_end<P: AsRef<Path>>(
 /// * `source` - Source of the event (CLI, daemon, etc.).
 /// * `profile_name` - Name of the archive profile being run.
 /// * `hosts_total` - Number of hosts selected for this run.
+/// * `job_id` - Identifier of the job, which its log files are named after.
 ///
 /// # Errors
 ///
@@ -317,6 +318,7 @@ pub async fn create_event_archive_start<P: AsRef<Path>>(
     source: EventSource,
     profile_name: &str,
     hosts_total: usize,
+    job_id: &str,
 ) -> Result<()> {
     let event = Event {
         id: uuid.to_vec(),
@@ -338,6 +340,8 @@ pub async fn create_event_archive_start<P: AsRef<Path>>(
             file_count: 0,
             archive_size: 0,
             cancelled: false,
+            job_id: job_id.to_string(),
+            host_failures: Vec::new(),
         })),
     };
 
@@ -358,10 +362,13 @@ pub async fn create_event_archive_start<P: AsRef<Path>>(
 /// * `profile_name` - Name of the archive profile that was run.
 /// * `hosts_total` - Number of hosts selected for this run.
 /// * `hosts_done` - Number of hosts actually processed.
-/// * `failed_hosts` - Hostnames that failed during this run.
+/// * `host_failures` - Hosts that failed during this run, and why.
 /// * `file_count` - Total number of files archived.
 /// * `archive_size` - Total size of the archived data, in bytes.
 /// * `cancelled` - Whether the run was cancelled before completing normally.
+/// * `job_id` - Identifier of the job, which its log files are named after.
+///
+/// `error_messages` is left empty: the causes are in `host_failures`, by host.
 ///
 /// # Errors
 ///
@@ -379,14 +386,15 @@ pub async fn create_event_archive_end<P: AsRef<Path>>(
     profile_name: &str,
     hosts_total: usize,
     hosts_done: usize,
-    failed_hosts: &[String],
+    host_failures: Vec<ArchiveHostFailure>,
     file_count: usize,
     archive_size: u64,
     cancelled: bool,
+    job_id: &str,
 ) -> Result<()> {
     let status = if cancelled {
         EventStatus::Cancelled
-    } else if !failed_hosts.is_empty() {
+    } else if !host_failures.is_empty() {
         EventStatus::GenericError
     } else {
         EventStatus::Success
@@ -408,10 +416,15 @@ pub async fn create_event_archive_end<P: AsRef<Path>>(
             profile_name: profile_name.to_string(),
             hosts_total: hosts_total as u64,
             hosts_done: hosts_done as u64,
-            failed_hosts: failed_hosts.to_vec(),
+            failed_hosts: host_failures
+                .iter()
+                .map(|failure| failure.hostname.clone())
+                .collect(),
             file_count: file_count as u64,
             archive_size,
             cancelled,
+            job_id: job_id.to_string(),
+            host_failures,
         })),
     };
 
@@ -540,6 +553,7 @@ mod tests {
             EventSource::Cli,
             "nightly-cold-storage",
             2,
+            "job",
         )
         .await
         .unwrap();
@@ -552,10 +566,11 @@ mod tests {
             "nightly-cold-storage",
             2,
             2,
-            &[],
+            Vec::new(),
             42,
             123_456,
             false,
+            "job",
         )
         .await
         .unwrap();
@@ -578,6 +593,7 @@ mod tests {
                 assert_eq!(info.profile_name, "nightly-cold-storage");
                 assert_eq!(info.hosts_total, 2);
                 assert_eq!(info.hosts_done, 0);
+                assert_eq!(info.job_id, "job");
             }
             other => panic!("expected Archive information, got {other:?}"),
         }
@@ -593,6 +609,7 @@ mod tests {
                 assert_eq!(info.file_count, 42);
                 assert_eq!(info.archive_size, 123_456);
                 assert!(!info.cancelled);
+                assert_eq!(info.job_id, "job");
             }
             other => panic!("expected Archive information, got {other:?}"),
         }
@@ -604,6 +621,11 @@ mod tests {
         let config = Configuration::from_backup_path(dir.path().to_path_buf());
         let events_path = &config.path.events_path;
 
+        let failure = ArchiveHostFailure {
+            hostname: "host-b".to_string(),
+            message: "could not acquire the shared host lock after 30s".to_string(),
+            skipped: Vec::new(),
+        };
         let run_id = Uuid::new_v4();
         create_event_archive_end(
             &config,
@@ -613,10 +635,11 @@ mod tests {
             "profile-with-failures",
             3,
             2,
-            &["host-b".to_string()],
+            vec![failure.clone()],
             10,
             1000,
             false,
+            "job",
         )
         .await
         .unwrap();
@@ -631,5 +654,61 @@ mod tests {
             .expect("archive end event should be persisted");
 
         assert_eq!(event.status, EventStatus::GenericError as i32);
+        // Shown once, for its host.
+        assert!(event.error_messages.is_empty());
+        let Some(Information::Archive(info)) = &event.information else {
+            panic!("expected Archive information, got {event:?}");
+        };
+        assert_eq!(info.failed_hosts, ["host-b"]);
+        assert_eq!(info.host_failures, [failure]);
+    }
+
+    /// The message as the versions before `job_id` and `host_failures` wrote it.
+    #[derive(Clone, PartialEq, prost::Message)]
+    struct OldArchiveInformation {
+        #[prost(string, tag = "1")]
+        profile_name: String,
+        #[prost(uint64, tag = "2")]
+        hosts_total: u64,
+        #[prost(uint64, tag = "3")]
+        hosts_done: u64,
+        #[prost(string, repeated, tag = "4")]
+        failed_hosts: Vec<String>,
+        #[prost(uint64, tag = "5")]
+        file_count: u64,
+        #[prost(uint64, tag = "6")]
+        archive_size: u64,
+        #[prost(bool, tag = "7")]
+        cancelled: bool,
+    }
+
+    #[test]
+    fn an_archive_event_without_the_new_fields_is_still_readable() {
+        use prost::Message;
+
+        let old = OldArchiveInformation {
+            profile_name: "nas".into(),
+            hosts_total: 3,
+            hosts_done: 3,
+            failed_hosts: vec!["web".into()],
+            file_count: 42,
+            archive_size: 1000,
+            cancelled: true,
+        };
+        let read = EventArchiveInformation::decode(old.encode_to_vec().as_slice()).unwrap();
+        assert_eq!(
+            read,
+            EventArchiveInformation {
+                profile_name: "nas".into(),
+                hosts_total: 3,
+                hosts_done: 3,
+                failed_hosts: vec!["web".into()],
+                file_count: 42,
+                archive_size: 1000,
+                cancelled: true,
+                job_id: String::new(),
+                host_failures: Vec::new(),
+            }
+        );
     }
 }

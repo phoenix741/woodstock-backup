@@ -8,14 +8,23 @@ use redis::AsyncCommands;
 use tokio::sync::{mpsc, Mutex};
 use tokio_util::sync::CancellationToken;
 use woodstock::{
-    archiving::{with_destination_lock, ArchiveRunStatus},
-    config::{ArchivingConfig, Backup, BackupStatus, Configuration, Hosts},
+    archiving::{with_destination_lock, ArchiveHostExecutionState, ArchiveRunStatus, ArchiveState},
+    config::{
+        ArchivingConfig, Backup, BackupStatus, Configuration, Hosts, ShareRecord,
+        ShareSnapshotMethod,
+    },
+    event::Information,
+    events::read_events,
+    proto::save_file,
+    utils::compression::CompressionFormat,
+    ArchiveErrorType, Event, EventArchiveInformation, EventStatus, EventStep, FileManifest,
+    FileManifestStat, FileManifestType,
 };
 use woodstock_server_rs::jobs::{
     archive_schedule::{check_and_enqueue_due_archives, next_archive_wakeup},
     decision::SchedulingConfig,
     producers::Producers,
-    progress::request_cancel,
+    progress::{request_cancel, JobKind, ProgressReader},
     state::ApiWorkerState,
     storage::{queue_storage, worker_builder},
     types::{ArchiveJobData, ArchiveRunJobData},
@@ -100,12 +109,40 @@ impl Server {
 
     /// Declares a host having one completed backup, and returns its unique name.
     async fn add_host(&self) -> String {
+        self.add_host_with(Vec::new()).await
+    }
+
+    /// Same as [`Self::add_host`], with a backup made of `entries`.
+    async fn add_host_with(&self, entries: Vec<FileManifest>) -> String {
         let hostname = format!("host-{}", ulid::Ulid::generate());
-        self.state
-            .backups
-            .add_or_replace_backup(&hostname, &completed_backup())
+        let backup = completed_backup();
+        let backups = &self.state.backups;
+        backups
+            .add_or_replace_backup(&hostname, &backup)
             .await
             .unwrap();
+        if !entries.is_empty() {
+            let directory = backups.get_backup_destination_directory(&hostname, backup.id);
+            tokio::fs::create_dir_all(directory).await.unwrap();
+            let share = ShareRecord {
+                path: "/share".into(),
+                snapshot_method: ShareSnapshotMethod::None,
+                snapshot_failure_reason: None,
+            };
+            backups
+                .add_backup_share_record(&hostname, backup.id, share)
+                .await
+                .unwrap();
+            let manifest = backups.get_manifest(&hostname, backup.id, "/share");
+            save_file(
+                &manifest.manifest_path,
+                futures::stream::iter(entries),
+                false,
+                CompressionFormat::Zstd,
+            )
+            .await
+            .unwrap();
+        }
 
         let hosts_yml = &self.config.path.config_path_hosts;
         let mut hosts = tokio::fs::read_to_string(hosts_yml)
@@ -162,6 +199,35 @@ impl Server {
     async fn is_running(&self) -> bool {
         let archiving = ArchivingConfig::new(self.config.clone());
         archiving.is_running(&self.profile).await.unwrap()
+    }
+
+    /// What the task card of a job shows.
+    async fn task_state(&self, job_id: &str) -> ArchiveState {
+        let reader = ProgressReader::new(self.redis.clone()).await.unwrap();
+        match reader.get(job_id).await.expect("a known job").kind {
+            JobKind::Archive(data) => data.progress.expect("a published state"),
+            kind => panic!("not an archive job: {kind:?}"),
+        }
+    }
+
+    /// The events of the archive runs, in order.
+    async fn archive_events(&self) -> Vec<(Event, EventArchiveInformation)> {
+        let today = chrono::Utc::now().date_naive();
+        let yesterday = today.pred_opt().unwrap();
+        read_events(
+            &self.config,
+            &self.config.path.events_path,
+            yesterday,
+            today,
+        )
+        .await
+        .unwrap()
+        .into_iter()
+        .filter_map(|event| match event.information.clone() {
+            Some(Information::Archive(information)) => Some((event, information)),
+            _ => None,
+        })
+        .collect()
     }
 
     async fn last_run(&self) -> Option<DateTime<Local>> {
@@ -278,6 +344,26 @@ impl Server {
     }
 }
 
+fn dir(path: &str) -> FileManifest {
+    FileManifest {
+        path: path.as_bytes().to_vec(),
+        stats: Some(FileManifestStat {
+            file_type: FileManifestType::Directory as i32,
+            mode: 0o755,
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
+/// A file whose content is not in the pool.
+fn lost_file(path: &str) -> FileManifest {
+    let mut file = dir(path);
+    file.stats.as_mut().unwrap().file_type = FileManifestType::RegularFile as i32;
+    file.chunks = vec![vec![0xAA; 32]];
+    file
+}
+
 fn completed_backup() -> Backup {
     Backup {
         id: uuid::Uuid::now_v7(),
@@ -331,6 +417,62 @@ async fn a_host_being_written_by_another_run_is_skipped_and_the_run_goes_on() {
 
     assert!(!server.is_archived(&busy));
     assert!(server.is_archived(&free));
+
+    let (_, end) = server.archive_events().await.pop().unwrap();
+    assert_eq!(end.failed_hosts, std::slice::from_ref(&busy));
+    let failure = &end.host_failures[0];
+    assert_eq!(failure.hostname, busy);
+    assert!(
+        failure.message.contains("still running (waited 30s)"),
+        "{}",
+        failure.message
+    );
+    assert!(failure.skipped.is_empty());
+}
+
+#[tokio::test]
+async fn a_host_with_lost_content_says_why_it_failed_in_the_task_and_in_the_event() {
+    let server = Server::new().await;
+    let mut entries = vec![dir("dir")];
+    entries.extend((0..7).map(|i| lost_file(&format!("dir/{i}"))));
+    let host = server.add_host_with(entries).await;
+
+    for format in ["{ type: tar }", "{ type: dir }"] {
+        let profile = server.profile_yml().replace("{ type: tar }", format);
+        server.write_archiving_yml(&profile).await;
+        let job_id = server.enqueue_run(&host).await;
+        server.execute(&job_id, &[&host], 1).await.unwrap();
+
+        let state = server.task_state(&job_id).await;
+        assert_eq!(state.failed_hosts, std::slice::from_ref(&host), "{format}");
+        let host_state = &state.host_states[0];
+        assert_eq!(
+            host_state.execution_state,
+            ArchiveHostExecutionState::Failed
+        );
+        let failure = host_state.failure.clone().unwrap();
+        assert_eq!(failure.message, "7 of 8 entries skipped");
+        assert_eq!(failure.skipped.len(), 1);
+        assert_eq!(
+            failure.skipped[0].error_type(),
+            ArchiveErrorType::PoolUnreadable
+        );
+        assert_eq!(failure.skipped[0].count, 7);
+        assert_eq!(failure.skipped[0].examples.len(), 5);
+
+        let mut events = server.archive_events().await;
+        let (event, end) = events.pop().unwrap();
+        assert_eq!(event.step, EventStep::End as i32);
+        assert_eq!(event.status, EventStatus::GenericError as i32);
+        assert!(event.error_messages.is_empty(), "the cause is shown once");
+        assert_eq!(end.failed_hosts, std::slice::from_ref(&host));
+        assert_eq!(end.host_failures, [failure]);
+        assert_eq!(end.job_id, job_id);
+        // A run that never ends also gives access to its log.
+        let (_, start) = events.pop().unwrap();
+        assert_eq!(start.job_id, job_id);
+    }
+    assert!(server.is_archived(&host), "the tar archive is kept");
 }
 
 #[tokio::test]
@@ -402,6 +544,7 @@ async fn a_planned_run_enqueued_twice_is_executed_once() {
     let (job_id, job) = jobs[1].clone();
     server.execute_job(&job_id, job, 1).await.unwrap();
     assert!(!server.is_archived(&host));
+    assert_cancelled(&server.task_state(&job_id).await);
     assert_eq!(server.last_run().await, last_run);
 }
 
@@ -599,6 +742,22 @@ async fn cancelling_a_run_frees_its_profile() {
         .unwrap();
     assert!(!server.is_running().await);
     assert!(!server.is_archived(&host));
+
+    assert_cancelled(&server.task_state(&running.0).await);
+    let (event, end) = server.archive_events().await.pop().unwrap();
+    assert_eq!(event.status, EventStatus::Cancelled as i32);
+    assert!(end.failed_hosts.is_empty() && end.host_failures.is_empty());
+    assert_eq!(end.job_id, running.0);
+}
+
+/// A cancelled run is not a failed one.
+fn assert_cancelled(state: &ArchiveState) {
+    assert!(state.cancelled);
+    assert!(state.failed_hosts.is_empty());
+    for host in &state.host_states {
+        assert_eq!(host.execution_state, ArchiveHostExecutionState::Cancelled);
+        assert_eq!(host.failure, None);
+    }
 }
 
 #[tokio::test]

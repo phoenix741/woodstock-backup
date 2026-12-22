@@ -34,6 +34,8 @@ pub(super) struct MirrorLayout {
     /// Every directory the share needs, listed by its manifest or not, and the roots of all
     /// the shares.
     required_dirs: HashSet<PathBuf>,
+    /// How many entries the backup of the share has.
+    entries_total: u64,
 }
 
 impl MirrorLayout {
@@ -97,6 +99,7 @@ impl MirrorLayout {
                 return Ok(());
             }
             let entry = entry?;
+            self.entries_total += 1;
             self.guard.register(&self.share_root, &entry);
             let Ok(path) = self.locate(&entry) else {
                 continue;
@@ -231,6 +234,10 @@ impl MirrorLayout {
                 false
             }
         }
+    }
+
+    pub(super) fn entries_total(&self) -> u64 {
+        self.entries_total
     }
 
     fn locate(&self, entry: &FileManifest) -> Result<PathBuf> {

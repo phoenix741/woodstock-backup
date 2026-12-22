@@ -16,7 +16,7 @@ use woodstock::archiving::dir_sync::{
     DirSyncOutput,
 };
 use woodstock::config::Backup;
-use woodstock::{EntryType, FileManifest, FileManifestType};
+use woodstock::{ArchiveErrorType, ArchiveHostFailure, EntryType, FileManifest, FileManifestType};
 
 impl Fixture {
     async fn sync(&self, backup: &Backup) -> DirSyncOutput {
@@ -42,7 +42,7 @@ impl Fixture {
     async fn archive_and_settle(&self, entries: Vec<FileManifest>) -> DirSyncOutput {
         let backup = self.backup(entries).await;
         let output = self.sync(&backup).await;
-        assert_eq!(output.skipped, 0, "{output:?}");
+        assert_eq!(output.skipped.total(), 0, "{output:?}");
         let again = self.sync(&backup).await;
         assert_eq!(counts(&again), (0, 0, 0, 0), "a second run changes nothing");
         output
@@ -71,13 +71,17 @@ impl Fixture {
     }
 }
 
-fn counts(output: &DirSyncOutput) -> (usize, usize, usize, usize) {
+fn counts(output: &DirSyncOutput) -> (usize, usize, usize, u64) {
     (
         output.added,
         output.modified,
         output.removed,
-        output.skipped,
+        output.skipped.total(),
     )
+}
+
+fn failure(output: DirSyncOutput) -> ArchiveHostFailure {
+    ArchiveHostFailure::from_skipped(HOST, output.skipped, output.entries_total).unwrap()
 }
 
 fn mode(path: &Path) -> u32 {
@@ -383,7 +387,11 @@ async fn nothing_goes_through_a_link_found_in_the_archive() {
         let backup = host.backup(new).await;
         for _ in 0..2 {
             let output = host.sync(&backup).await;
-            assert_eq!(output.skipped, 2, "chmod and created, link on {planted}");
+            assert_eq!(
+                output.skipped.total(),
+                2,
+                "chmod and created, link on {planted}"
+            );
             assert_eq!((tree(&outside), modes()), before, "link on {planted}");
         }
         let link = std::fs::read_link(host.mirror().join(planted)).unwrap();
@@ -402,7 +410,7 @@ async fn a_replacement_without_its_content_is_finished_by_the_next_run() {
 
     let hidden = host.tmp.path().join("hidden-pool");
     std::fs::rename(host.pool_path(), &hidden).unwrap();
-    assert_eq!(host.sync(&backup).await.skipped, 1);
+    assert_eq!(host.sync(&backup).await.skipped.total(), 1);
     std::fs::rename(&hidden, host.pool_path()).unwrap();
 
     assert_eq!(counts(&host.sync(&backup).await), (1, 0, 0, 0));
@@ -425,7 +433,7 @@ async fn a_link_that_could_not_be_replaced_is_replaced_by_a_later_run() {
 
     let parent = host.mirror().join("a");
     std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o500)).unwrap();
-    assert_eq!(host.sync(&backup).await.skipped, 1);
+    assert_eq!(host.sync(&backup).await.skipped.total(), 1);
     std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o755)).unwrap();
 
     assert_eq!(counts(&host.sync(&backup).await), (1, 0, 0, 0));
@@ -441,7 +449,7 @@ async fn a_new_share_replaces_the_link_that_another_one_had_at_its_root() {
         let backup = host
             .backup_shares(vec![("/", vec![symlink("home", host.outside())])])
             .await;
-        assert_eq!(host.sync(&backup).await.skipped, 0);
+        assert_eq!(host.sync(&backup).await.skipped.total(), 0);
 
         let mut shares = Vec::new();
         for share in order {
@@ -453,7 +461,7 @@ async fn a_new_share_replaces_the_link_that_another_one_had_at_its_root() {
         }
         let backup = host.backup_shares(shares).await;
 
-        assert_eq!(host.sync(&backup).await.skipped, 0, "{order:?}");
+        assert_eq!(host.sync(&backup).await.skipped.total(), 0, "{order:?}");
         host.assert_outside_untouched();
         let home = host.destination().join(HOST).join("home");
         assert_eq!(tree(&home), ["file f:content"], "{order:?}");
@@ -522,7 +530,7 @@ async fn a_share_does_not_divert_another_one() {
         let backup = host.backup_shares(shares.to_vec()).await;
         let output = host.sync(&backup).await;
 
-        assert_eq!(output.skipped, 1);
+        assert_eq!(output.skipped.total(), 1);
         host.assert_outside_untouched();
         let root = host.destination().join(HOST);
         assert_eq!(tree(&root.join("home")), ["file f:content"]);
@@ -644,6 +652,56 @@ async fn a_long_name_that_is_not_utf8_is_archived() {
     assert_eq!(std::fs::read(path).unwrap(), b"content");
 }
 
+/// The same `NotFound` is not the same problem on each side.
+#[tokio::test]
+async fn a_lost_content_and_a_missing_destination_file_are_told_apart() {
+    let host = Fixture::new();
+    let kept = host.file("kept", b"content").await;
+    let deleted = host.file("deleted", b"content").await;
+    host.archive_and_settle(vec![kept.clone(), deleted.clone()])
+        .await;
+    // The regular files are not looked at by a run, so only the change of permissions fails.
+    std::fs::remove_file(host.mirror().join("deleted")).unwrap();
+
+    let mut lost = host.file("lost", b"content").await;
+    lost.chunks = vec![vec![0xAA; 32]];
+    lost.hash = vec![0xAA; 32];
+    let mut never_stored = host.file("never-stored", b"other content").await;
+    never_stored.chunks.push(Vec::new());
+    let output = host
+        .archive(vec![kept, with_mode(deleted, 0o600), lost, never_stored])
+        .await;
+
+    let failure = failure(output);
+    assert_eq!(failure.message, "3 of 4 entries skipped");
+    let groups: Vec<_> = failure
+        .skipped
+        .iter()
+        .map(|group| (group.error_type(), group.count))
+        .collect();
+    assert_eq!(
+        groups,
+        [
+            (ArchiveErrorType::PoolUnreadable, 2),
+            (ArchiveErrorType::NotFound, 1)
+        ]
+    );
+    assert_eq!(failure.skipped[1].examples[0].path, "share/deleted");
+    assert_eq!(tree(&host.mirror()), ["kept f:content"]);
+}
+
+#[tokio::test]
+async fn a_refused_entry_is_reported_with_its_reason() {
+    let host = Fixture::new();
+    let evil = host.file("/etc/passwd", b"evil").await;
+    let failure = failure(host.archive(vec![evil]).await);
+
+    let group = &failure.skipped[0];
+    assert_eq!(group.error_type(), ArchiveErrorType::Other);
+    assert_eq!(group.examples[0].path, "share//etc/passwd");
+    assert_eq!(group.examples[0].message, "refused, the path is absolute");
+}
+
 /// An unreadable manifest is not an empty backup.
 #[tokio::test]
 async fn an_unreadable_manifest_fails_the_host_and_removes_nothing() {
@@ -694,7 +752,11 @@ async fn what_a_failed_change_leaves_on_the_disk_is_removed_with_its_entry() {
 
         let failing = host.backup(vec![unreadable("x")]).await;
         for _ in 0..2 {
-            assert_eq!(host.sync(&failing).await.skipped, 1, "retried by each run");
+            assert_eq!(
+                host.sync(&failing).await.skipped.total(),
+                1,
+                "retried by each run"
+            );
             assert_eq!(tree(&host.mirror()), left);
             assert_eq!(host.archived_paths().await, ["x"]);
         }
@@ -714,7 +776,7 @@ async fn a_failed_change_is_applied_once_its_content_is_readable() {
     let new = host.file("file", b"new").await;
     let mut broken = unreadable("file");
     broken.hash.clone_from(&new.hash);
-    assert_eq!(host.archive(vec![broken]).await.skipped, 1);
+    assert_eq!(host.archive(vec![broken]).await.skipped.total(), 1);
 
     let output = host.archive_and_settle(vec![new]).await;
     assert_eq!(counts(&output), (0, 1, 0, 0));
@@ -730,7 +792,7 @@ async fn a_failed_change_of_a_file_missing_from_the_disk_is_not_kept() {
     std::fs::remove_file(host.mirror().join("file")).unwrap();
 
     let backup = host.backup(vec![with_mode(file, 0o600)]).await;
-    assert_eq!(host.sync(&backup).await.skipped, 1);
+    assert_eq!(host.sync(&backup).await.skipped.total(), 1);
     assert_eq!(host.archived_paths().await, [""; 0]);
 
     assert_eq!(counts(&host.sync(&backup).await), (1, 0, 0, 0));
@@ -745,7 +807,7 @@ async fn a_directory_kept_by_a_refused_change_is_removed_with_its_entry() {
     host.archive_and_settle(vec![dir("x"), child.clone()]).await;
 
     let file = host.file("x", b"file").await;
-    assert_eq!(host.archive(vec![file, child]).await.skipped, 1);
+    assert_eq!(host.archive(vec![file, child]).await.skipped.total(), 1);
     assert_eq!(tree(&host.mirror()), ["x d", "x/child f:child"]);
 
     host.archive_and_settle(vec![]).await;
@@ -773,7 +835,7 @@ async fn a_share_does_not_remove_the_files_of_a_deeper_one() {
                 shares.push(("/home", user.clone()));
             }
             let backup = host.backup_shares(shares).await;
-            assert_eq!(host.sync(&backup).await.skipped, 0);
+            assert_eq!(host.sync(&backup).await.skipped.total(), 0);
 
             let shares = order.map(|share| match share {
                 "/" => (share, vec![etc.clone()]),
@@ -791,7 +853,7 @@ async fn a_share_does_not_remove_the_files_of_a_deeper_one() {
             assert_eq!(removed, ["homework"], "{order:?} {home_already_archived}");
 
             let output = host.sync(&backup).await;
-            assert_eq!((output.removed, output.skipped), (1, 0));
+            assert_eq!((output.removed, output.skipped.total()), (1, 0));
             let root = host.destination().join(HOST);
             let expected = ["user d", "user/a f:content"];
             assert_eq!(

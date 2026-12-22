@@ -24,9 +24,11 @@ use std::io::ErrorKind;
 use std::path::Path;
 
 use eyre::Result;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 use tracing::{debug, warn};
 
 use super::confined_dir::ConfinedDir;
+use super::pool_content::{check_pool_content, PoolReadError};
 use crate::utils::path::vec_to_path;
 use crate::utils::restore_metadata::{acl, permission_bits, xattr};
 use crate::{FileManifest, FileManifestType, SourceOs};
@@ -40,7 +42,8 @@ use crate::{FileManifest, FileManifestType, SourceOs};
 /// Blocks on the filesystem: run it on a blocking thread.
 ///
 /// # Errors
-/// Returns an error if the filesystem entry cannot be created or written.
+/// Returns an error if the filesystem entry cannot be created or written, or a
+/// [`PoolReadError`] if its content cannot be read.
 pub async fn materialize_entry(
     entry: &FileManifest,
     root: &ConfinedDir,
@@ -71,6 +74,10 @@ pub async fn materialize_entry(
             root.create_symlink(path, &vec_to_path(&entry.symlink))?;
         }
         FileManifestType::RegularFile | FileManifestType::Unknown => {
+            check_pool_content(entry, pool_path)
+                .await
+                .map_err(PoolReadError::from)?;
+
             // Content is written to a temp sibling first, then renamed onto
             // `path` — renaming only needs write access to the parent directory, not to
             // `path` itself, so this sidesteps EACCES on a destination stuck at a
@@ -82,8 +89,17 @@ pub async fn materialize_entry(
 
             let reader = entry.open_from_pool(pool_path);
             tokio::pin!(reader);
-            tokio::io::copy(&mut reader, &mut writer).await?;
-            tokio::io::AsyncWriteExt::flush(&mut writer).await?;
+            // Not `tokio::io::copy`, which does not say which side has failed.
+            loop {
+                let content = reader.fill_buf().await.map_err(PoolReadError::from)?;
+                let size = content.len();
+                if size == 0 {
+                    break;
+                }
+                writer.write_all(content).await?;
+                reader.consume(size);
+            }
+            writer.flush().await?;
             drop(writer);
 
             // On the open file, before it can be reached under its final name.
