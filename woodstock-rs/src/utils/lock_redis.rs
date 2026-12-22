@@ -43,6 +43,7 @@ pub enum HostLockOperation {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ArchiveLockOperation {
+    RunProfile,
     WriteDestination,
 }
 
@@ -87,6 +88,7 @@ impl HostLockOperation {
 impl ArchiveLockOperation {
     fn as_str(&self) -> &'static str {
         match self {
+            Self::RunProfile => "archive_run_profile",
             Self::WriteDestination => "archive_write_destination",
         }
     }
@@ -159,6 +161,7 @@ impl From<&str> for LockOperation {
             "restore" => Self::Host(HostLockOperation::Restore),
             "remove" => Self::Host(HostLockOperation::Remove),
             "archive" => Self::Host(HostLockOperation::Archive),
+            "archive_run_profile" => Self::Archive(ArchiveLockOperation::RunProfile),
             "archive_write_destination" => Self::Archive(ArchiveLockOperation::WriteDestination),
             "save_backup" => Self::Pool(PoolLockOperation::SaveBackup),
             "fsck" => Self::Pool(PoolLockOperation::Fsck),

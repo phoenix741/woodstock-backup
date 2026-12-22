@@ -105,7 +105,7 @@ const runArchive = async () => {
     }
     errorMessage.value = 'No host matched the profile’s selection — nothing was launched.';
   } catch (error) {
-    // Refused by the server, e.g. because this profile is already queued or running.
+    // Refused by the server, e.g. because this profile is already running.
     errorMessage.value = error instanceof Error ? error.message : String(error);
   }
   dialogState.value = RunDialogState.Error;

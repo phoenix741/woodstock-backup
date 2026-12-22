@@ -4,7 +4,6 @@ use uuid::Uuid;
 use crate::api::dto::{ArchiveRunResponse, JobResponse, RestoreInput};
 use crate::api::ApiServerState;
 use crate::auth::authz::CurrentUser;
-use crate::jobs::producers::ArchiveEnqueueOutcome;
 use crate::jobs::progress::{JobKind, JobStatus};
 use crate::jobs::types::RestoreJobData;
 
@@ -54,8 +53,8 @@ impl MutationRoot {
     /// Triggers an archive profile run now — regardless of whether it is
     /// enabled or due (same semantics as `ws_console archive run`). If
     /// `host` is omitted, archives the profile's full host selection.
-    /// Refused while a run of this profile, even for another host, is
-    /// already queued or in progress.
+    /// Refused while a run of this profile, even for another host, is in
+    /// progress.
     #[graphql(name = "runArchive")]
     async fn run_archive(
         &self,
@@ -70,26 +69,13 @@ impl MutationRoot {
         let state = ctx.data::<ApiServerState>()?;
         let mut producers = state.producers.lock().await;
 
-        let outcome = if let Some(host) = host {
-            producers.enqueue_archive_run(&profile, vec![host]).await
-        } else {
-            let archiving = woodstock::config::ArchivingConfig::new(state.config.clone());
-            producers
-                .enqueue_archive_profile(&archiving, &profile)
-                .await
-        }
-        .map_err(|e| async_graphql::Error::new(e.to_string()))?;
-
-        let job_ids = match outcome {
-            ArchiveEnqueueOutcome::Enqueued(job_id) => vec![job_id],
-            ArchiveEnqueueOutcome::NoHostSelected => Vec::new(),
-            ArchiveEnqueueOutcome::AlreadyActive => {
-                return Err(async_graphql::Error::new(format!(
-                    "A run of archive profile \"{profile}\" is already queued or in progress. \
-                     Wait for it to finish, or cancel it from the task list."
-                )))
-            }
-        };
+        let archiving = woodstock::config::ArchivingConfig::new(state.config.clone());
+        let job_ids = producers
+            .enqueue_manual_archive(&archiving, &profile, host)
+            .await
+            .map_err(|e| async_graphql::Error::new(e.to_string()))?
+            .into_iter()
+            .collect();
 
         Ok(ArchiveRunResponse { job_ids })
     }

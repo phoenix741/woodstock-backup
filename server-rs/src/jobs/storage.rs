@@ -32,7 +32,7 @@ const ORPHAN_TIMEOUT_QUICK: Duration = Duration::from_secs(300);
 /// Set to 1 hour. Backup/restore jobs stream large datasets over gRPC and can
 /// run for many hours; 1h gives enough slack that a healthy job is never
 /// re-enqueued, while still recovering quickly after a real worker crash.
-pub(crate) const ORPHAN_TIMEOUT_LONG: Duration = Duration::from_secs(3_600); // 1 hour
+const ORPHAN_TIMEOUT_LONG: Duration = Duration::from_secs(3_600); // 1 hour
 
 /// Orphan timeout for maintenance jobs (fsck, cleanup_refcnt).
 ///
@@ -86,32 +86,14 @@ pub async fn enqueue<T>(storage: &mut RedisStorage<T>, job: T) -> Result<String>
 where
     T: Serialize + DeserializeOwned + Send + Sync + Unpin + 'static,
 {
-    let id = new_job_id();
-    enqueue_with_id(storage, &id, job).await?;
-    Ok(id)
-}
-
-/// The id of a job about to be pushed with [`enqueue_with_id`].
-pub fn new_job_id() -> String {
-    ulid::Ulid::generate().to_string()
-}
-
-/// Same as [`enqueue`], for a caller that needs the id before the job can start.
-///
-/// # Errors
-/// Fails if the job cannot be written to Redis.
-pub async fn enqueue_with_id<T>(storage: &mut RedisStorage<T>, id: &str, job: T) -> Result<()>
-where
-    T: Serialize + DeserializeOwned + Send + Sync + Unpin + 'static,
-{
+    let id = ulid::Ulid::generate().to_string();
     let task = TaskBuilder::new(job)
-        .task_id(TaskId::from_string(id.to_string()))
+        .task_id(TaskId::from_string(id.clone()))
         .max_attempts(MAX_ATTEMPTS)
         .build();
     storage.push_task(task).await?;
-    Ok(())
+    Ok(id)
 }
-
 #[derive(Clone)]
 pub struct ApalisRedisStorage {
     pub schedule_storage: RedisStorage<ScheduleQueueJob>,
