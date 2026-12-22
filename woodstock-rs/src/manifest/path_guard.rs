@@ -9,38 +9,28 @@
 //! [`crate::archiving::confined_dir`].
 
 use std::collections::HashSet;
-use std::fmt;
 use std::path::{Component, Path, PathBuf};
+
+use thiserror::Error;
 
 use crate::{FileManifest, FileManifestType};
 
 /// Why an entry is refused.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum RefusedPath {
     /// The path is absolute, or names a Windows drive.
+    #[error("refused, the path is absolute")]
     Absolute,
     /// The path contains `..`.
+    #[error("refused, the path contains '..'")]
     ParentComponent,
     /// The same manifest has a symbolic link at this path, or above it.
+    #[error("refused, the backup has a symbolic link at {0:?}")]
     ThroughSymlink(PathBuf),
     /// Something else than a directory, where the root of a share has to be.
+    #[error("refused, not a directory at the root of a share")]
     ShareRoot,
 }
-
-impl fmt::Display for RefusedPath {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Absolute => write!(f, "refused, the path is absolute"),
-            Self::ParentComponent => write!(f, "refused, the path contains '..'"),
-            Self::ThroughSymlink(link) => {
-                write!(f, "refused, the backup has a symbolic link at {link:?}")
-            }
-            Self::ShareRoot => write!(f, "refused, not a directory at the root of a share"),
-        }
-    }
-}
-
-impl std::error::Error for RefusedPath {}
 
 /// Reduces `path` to the plain names it is made of, so that it can only designate something
 /// below the directory it is joined to (links aside).

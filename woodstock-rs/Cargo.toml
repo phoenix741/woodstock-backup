@@ -79,6 +79,7 @@ libc = "0.2"
 sysinfo = { workspace = true }
 cron = "0.17.0"
 tar = { workspace = true }
+thiserror = "2.0.21"
 mdns-sd = { workspace = true, optional = true }
 
 [target.'cfg(target_env = "musl")'.dependencies]
