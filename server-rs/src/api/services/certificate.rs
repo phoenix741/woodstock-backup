@@ -112,13 +112,15 @@ impl CertificateService {
             // The parser error is dropped: it can quote the key itself.
             let key = PrivateKeyDer::from_pem_slice(&key_pem)
                 .map_err(|_| eyre!("Not a PEM private key"))?;
-            let PrivateKeyDer::Pkcs1(pkcs1) = key else {
-                return Ok(KeyPair::try_from(&key)?);
-            };
-            let pkcs8 =
-                rsa::PrivateKey::from_pkcs1_der(pkcs1.secret_pkcs1_der())?.to_pkcs8_der()?;
-            let pkcs8 = PrivatePkcs8KeyDer::from(pkcs8.as_bytes());
-            Ok(KeyPair::try_from(&pkcs8)?)
+            match key {
+                PrivateKeyDer::Pkcs1(pkcs1) => {
+                    let pkcs8 = rsa::PrivateKey::from_pkcs1_der(pkcs1.secret_pkcs1_der())?
+                        .to_pkcs8_der()?;
+                    let pkcs8 = PrivatePkcs8KeyDer::from(pkcs8.as_bytes());
+                    Ok(KeyPair::try_from(&pkcs8)?)
+                }
+                other => Ok(KeyPair::try_from(&other)?),
+            }
         };
 
         parse().wrap_err_with(|| format!("Invalid CA key {}", key_path.display()))
