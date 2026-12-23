@@ -26,6 +26,9 @@ mod test_certificate_validation;
 #[cfg(test)]
 mod test_certificate_final_validation;
 
+#[cfg(test)]
+mod test_certificate_legacy_pki;
+
 pub use backups::BackupsService;
 pub use certificate::CertificateService;
 pub use files::FilesService;
