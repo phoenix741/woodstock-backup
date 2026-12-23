@@ -172,16 +172,6 @@ async fn a_file_with_a_lost_chunk_fails_the_host_but_not_the_other_entries() {
     let group = &failure.skipped[0];
     assert_eq!(group.error_type(), ArchiveErrorType::PoolUnreadable);
     assert_eq!(group.count, 3);
-    let mut paths: Vec<_> = group.examples.iter().map(|e| e.path.as_str()).collect();
-    paths.sort_unstable();
-    assert_eq!(
-        paths,
-        [
-            "share/first-lost",
-            "share/never-stored",
-            "share/second-lost"
-        ]
-    );
 }
 
 #[tokio::test]
@@ -200,7 +190,7 @@ async fn an_entry_without_content_to_lose_does_not_fail_the_host() {
 }
 
 #[tokio::test]
-async fn a_refused_entry_fails_the_host_with_its_reason() {
+async fn a_refused_entry_fails_the_host() {
     let host = Fixture::new();
     let entries = vec![
         host.file("../../parent", b"evil").await,
@@ -215,6 +205,5 @@ async fn a_refused_entry_fails_the_host_with_its_reason() {
     assert_eq!(failure.message, "1 of 2 entries skipped");
     let group = &failure.skipped[0];
     assert_eq!(group.error_type(), ArchiveErrorType::Other);
-    assert_eq!(group.examples[0].path, "share/../../parent");
-    assert_eq!(group.examples[0].message, "refused, the path contains '..'");
+    assert_eq!(group.count, 1);
 }

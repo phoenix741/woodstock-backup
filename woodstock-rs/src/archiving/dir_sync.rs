@@ -29,7 +29,7 @@ use tracing::{error, info, warn, Instrument};
 
 use super::archive_reader_worker_count;
 use super::confined_dir::{ConfinedDir, OnDisk};
-use super::failure::{shown_path, SkippedEntries};
+use super::failure::SkippedEntries;
 use super::fs_materialize;
 use super::mirror_layout::MirrorLayout;
 use super::tar_writer::ArchiveProgressCounters;
@@ -132,15 +132,14 @@ enum MaterializeOutcome {
     },
     Skipped {
         path: PathBuf,
-        /// Where it should have been in the directory of the host, and why it is not
-        /// there. `None` if the run was cancelled before.
-        failure: Option<(PathBuf, eyre::Report)>,
+        /// Why it is not there. `None` if the run was cancelled before.
+        failure: Option<eyre::Report>,
         previous: Option<Box<FileManifest>>,
     },
 }
 
 impl MaterializeOutcome {
-    fn skipped(change: ManifestChange, failure: Option<(PathBuf, eyre::Report)>) -> Self {
+    fn skipped(change: ManifestChange, failure: Option<eyre::Report>) -> Self {
         Self::Skipped {
             path: change.manifest.path(),
             failure,
@@ -261,7 +260,6 @@ async fn apply_changes(
     } = context;
     let mut lanes = Lanes::spawn(context);
     let mut refused = Vec::new();
-    let share_root = layout.share_root();
     let mut refused_summary = SkippedEntries::default();
 
     pin_mut!(changes);
@@ -284,7 +282,7 @@ async fn apply_changes(
             Err(err) => {
                 let path = change.manifest.path();
                 error!("Skipping {path:?} in dir archive for {hostname} (share {share}): {err:#}");
-                refused_summary.record(&shown_path(share_root, &path), &err);
+                refused_summary.record(&err);
                 refused.push((path, change.previous));
             }
         }
@@ -321,7 +319,7 @@ async fn apply_changes(
                 error!(
                     "Skipping removal of {path:?} in dir archive for {hostname} (share {share}): {err:#}"
                 );
-                totals.skipped.record(&shown_path(share_root, &path), &err);
+                totals.skipped.record(&err);
                 if !forgotten {
                     totals.not_removed.push(manifest);
                 }
@@ -392,7 +390,7 @@ async fn materialize(
             "Skipping {path:?} in dir archive for {} (share {}): {err:#}",
             context.hostname, context.share
         );
-        return MaterializeOutcome::skipped(change, Some((path, err)));
+        return MaterializeOutcome::skipped(change, Some(err));
     }
 
     if let Some(progress) = &context.progress {
@@ -433,8 +431,8 @@ async fn aggregate_materialize_results(
                 failure,
                 previous,
             } => {
-                if let Some((path, err)) = failure {
-                    totals.skipped.record(&path, &err);
+                if let Some(err) = failure {
+                    totals.skipped.record(&err);
                 }
                 totals.failed.insert(path, previous);
             }

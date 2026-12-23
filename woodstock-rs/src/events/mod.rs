@@ -336,7 +336,7 @@ pub async fn create_event_archive_start<P: AsRef<Path>>(
             profile_name: profile_name.to_string(),
             hosts_total: hosts_total as u64,
             hosts_done: 0,
-            failed_hosts: Vec::new(),
+            deprecated_failed_hosts: Vec::new(),
             file_count: 0,
             archive_size: 0,
             cancelled: false,
@@ -416,10 +416,7 @@ pub async fn create_event_archive_end<P: AsRef<Path>>(
             profile_name: profile_name.to_string(),
             hosts_total: hosts_total as u64,
             hosts_done: hosts_done as u64,
-            failed_hosts: host_failures
-                .iter()
-                .map(|failure| failure.hostname.clone())
-                .collect(),
+            deprecated_failed_hosts: Vec::new(),
             file_count: file_count as u64,
             archive_size,
             cancelled,
@@ -659,7 +656,7 @@ mod tests {
         let Some(Information::Archive(info)) = &event.information else {
             panic!("expected Archive information, got {event:?}");
         };
-        assert_eq!(info.failed_hosts, ["host-b"]);
+        assert!(info.deprecated_failed_hosts.is_empty());
         assert_eq!(info.host_failures, [failure]);
     }
 
@@ -702,7 +699,7 @@ mod tests {
                 profile_name: "nas".into(),
                 hosts_total: 3,
                 hosts_done: 3,
-                failed_hosts: vec!["web".into()],
+                deprecated_failed_hosts: vec!["web".into()],
                 file_count: 42,
                 archive_size: 1000,
                 cancelled: true,

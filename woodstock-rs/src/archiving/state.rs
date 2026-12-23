@@ -151,7 +151,7 @@ impl Default for ArchiveState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{ArchiveErrorType, ArchiveSkippedEntries, ArchiveSkippedExample};
+    use crate::{ArchiveErrorType, ArchiveSkippedEntries};
 
     #[test]
     fn percent_is_zero_when_max_unknown() {
@@ -213,10 +213,6 @@ mod tests {
                 skipped: vec![ArchiveSkippedEntries {
                     error_type: ArchiveErrorType::PoolUnreadable as i32,
                     count: 1,
-                    examples: vec![ArchiveSkippedExample {
-                        path: "share/file".into(),
-                        message: String::new(),
-                    }],
                 }],
             }),
             ..Default::default()

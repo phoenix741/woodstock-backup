@@ -6,19 +6,11 @@
 
 use std::fmt;
 use std::io;
-use std::path::{Path, PathBuf};
 
 use eyre::Report;
 
 use crate::manifest::PoolReadError;
-use crate::{ArchiveErrorType, ArchiveHostFailure, ArchiveSkippedEntries, ArchiveSkippedExample};
-
-/// Paths kept for each type of error.
-const MAX_EXAMPLES: usize = 5;
-
-/// Characters kept of a path, or of the message of an entry. Agents choose the paths, and the
-/// summary is published again at each progress tick.
-const MAX_EXAMPLE_CHARS: usize = 256;
+use crate::{ArchiveErrorType, ArchiveHostFailure, ArchiveSkippedEntries};
 
 /// Characters kept of the message of a host.
 const MAX_MESSAGE_CHARS: usize = 1024;
@@ -75,36 +67,22 @@ impl ArchiveErrorType {
 }
 
 /// The entries that are missing from the archive of a host although they should be there,
-/// grouped by type of error. Its size does not depend on their number.
+/// counted by type of error. The log of the job says which ones, and why.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct SkippedEntries {
     groups: Vec<ArchiveSkippedEntries>,
 }
 
 impl SkippedEntries {
-    /// Counts the entry at `path`, skipped because of `error`.
-    pub fn record(&mut self, path: &Path, error: &Report) {
-        let error_type = ArchiveErrorType::of(error);
-        let group = self.group(error_type);
-        group.count += 1;
-        if group.examples.len() < MAX_EXAMPLES {
-            group.examples.push(ArchiveSkippedExample {
-                path: shorten(&path.to_string_lossy(), MAX_EXAMPLE_CHARS),
-                message: match error_type {
-                    ArchiveErrorType::Other => shorten(&format!("{error:#}"), MAX_EXAMPLE_CHARS),
-                    _ => String::new(),
-                },
-            });
-        }
+    /// Counts an entry skipped because of `error`.
+    pub fn record(&mut self, error: &Report) {
+        self.group(ArchiveErrorType::of(error)).count += 1;
     }
 
     /// Adds the entries of `other`.
     pub fn merge(&mut self, other: Self) {
         for added in other.groups {
-            let group = self.group(added.error_type());
-            group.count += added.count;
-            let room = MAX_EXAMPLES - group.examples.len();
-            group.examples.extend(added.examples.into_iter().take(room));
+            self.group(added.error_type()).count += added.count;
         }
     }
 
@@ -175,67 +153,31 @@ impl fmt::Display for ArchiveHostFailure {
         write!(f, "{}", self.message)?;
         for group in &self.skipped {
             write!(f, "\n  {}: {}", group.error_type().label(), group.count)?;
-            for ArchiveSkippedExample { path, message } in &group.examples {
-                write!(f, "\n    {path}")?;
-                if !message.is_empty() {
-                    write!(f, " ({message})")?;
-                }
-            }
-            let shown = group.examples.len() as u64;
-            if group.count > shown {
-                write!(f, "\n    ... and {} more", group.count - shown)?;
-            }
         }
         Ok(())
     }
 }
 
-/// The path to show for an entry of a share, even if it is not one that can be written.
-pub(super) fn shown_path(share_root: &Path, path: &Path) -> PathBuf {
-    if share_root.as_os_str().is_empty() {
-        return path.to_path_buf();
-    }
-    // Not `join`, which an absolute path would replace.
-    let mut shown = share_root.as_os_str().to_owned();
-    shown.push("/");
-    shown.push(path);
-    shown.into()
-}
-
-/// Makes `text` printable on one line, and cuts its middle if it is longer than `max`
-/// characters: both ends of a path are useful.
+/// Makes `text` printable on one line, of at most `max` characters.
 fn shorten(text: &str, max: usize) -> String {
-    let escaped = |c: char| {
-        // An agent could otherwise send escape sequences to a terminal.
-        let (raw, escaped) = if c.is_control() {
-            (None, Some(c.escape_default()))
-        } else {
-            (Some(c), None)
-        };
-        raw.into_iter().chain(escaped.into_iter().flatten())
-    };
-
-    // A few more characters than `max` are enough to know that it is too long.
-    let start: Vec<char> = text.chars().flat_map(escaped).take(max + 1).collect();
-    if start.len() <= max {
-        return start.into_iter().collect();
-    }
-    let kept_end = max / 2;
-    let kept_start = max - kept_end - 1;
-    let tail: Vec<char> = text.chars().rev().take(kept_end).collect();
-    let mut end: Vec<char> = tail.into_iter().rev().flat_map(escaped).collect();
-    let end = end.split_off(end.len() - kept_end);
-    start[..kept_start]
-        .iter()
-        .chain(&['…'])
-        .chain(&end)
+    text.chars()
+        .flat_map(|c| {
+            // A path chosen by an agent could otherwise send escape sequences to a terminal.
+            let (raw, escaped) = if c.is_control() {
+                (None, Some(c.escape_default()))
+            } else {
+                (Some(c), None)
+            };
+            raw.into_iter().chain(escaped.into_iter().flatten())
+        })
+        .take(max)
         .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use eyre::{eyre, WrapErr};
+    use eyre::eyre;
     use std::io::{Error, ErrorKind};
 
     fn from_destination(kind: ErrorKind) -> Report {
@@ -294,64 +236,39 @@ mod tests {
     }
 
     #[test]
-    fn an_unknown_error_keeps_its_message() {
+    fn the_summary_counts_by_type_across_merges() {
         let mut skipped = SkippedEntries::default();
-        // The text looks like another type: it must not matter.
-        let error: Report = Err::<(), _>(eyre!("Permission denied by the moon"))
-            .wrap_err("cannot link")
-            .unwrap_err();
-        skipped.record(Path::new("a"), &error);
-        skipped.record(Path::new("b"), &from_destination(ErrorKind::NotFound));
+        for _ in 0..3 {
+            let mut lane = SkippedEntries::default();
+            // The text looks like another type: it must not matter.
+            lane.record(&eyre!("Permission denied by the moon"));
+            lane.record(&from_destination(ErrorKind::NotFound));
+            lane.record(&from_destination(ErrorKind::NotFound));
+            skipped.merge(lane);
+        }
 
-        let groups = failure(skipped, 2).skipped;
-        assert_eq!(groups[0].error_type(), ArchiveErrorType::NotFound);
-        assert_eq!(groups[0].examples[0].message, "");
-        assert_eq!(groups[1].error_type(), ArchiveErrorType::Other);
+        let failure = failure(skipped, 10);
+        assert_eq!(failure.message, "9 of 10 entries skipped");
+        let groups: Vec<_> = failure
+            .skipped
+            .iter()
+            .map(|group| (group.error_type(), group.count))
+            .collect();
         assert_eq!(
-            groups[1].examples[0].message,
-            "cannot link: Permission denied by the moon"
+            groups,
+            [
+                (ArchiveErrorType::NotFound, 6),
+                (ArchiveErrorType::Other, 3)
+            ]
         );
     }
 
     #[test]
-    fn the_summary_counts_everything_but_keeps_a_few_short_paths() {
-        let mut skipped = SkippedEntries::default();
-        for part in 0..4 {
-            let mut lane = SkippedEntries::default();
-            for i in 0..50_000 {
-                let path = format!("{part}/{i}/{}/end", "é".repeat(5_000 * usize::from(i < 9)));
-                lane.record(Path::new(&path), &from_destination(ErrorKind::NotFound));
-                let error = eyre!("{}", "x".repeat(5_000 * usize::from(i < 9)));
-                lane.record(Path::new(&path), &error);
-            }
-            skipped.merge(lane);
-        }
-        assert_eq!(skipped.total(), 400_000);
-
-        let failure = failure(skipped, 400_001);
-        assert_eq!(failure.message, "400000 of 400001 entries skipped");
-        assert_eq!(failure.skipped.len(), 2);
-        for group in &failure.skipped {
-            assert_eq!(group.count, 200_000);
-            assert_eq!(group.examples.len(), 5);
-            assert!(group.examples[0].path.starts_with("0/0/é"));
-            assert!(group.examples[0].path.ends_with("é/end"));
-        }
-        assert!(serde_json::to_string(&failure).unwrap().len() < 10_000);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_path_that_is_not_plain_text_is_made_printable() {
-        use std::os::unix::ffi::OsStrExt;
-
-        let mut skipped = SkippedEntries::default();
-        let path = std::ffi::OsStr::from_bytes(b"\xff\x1b[31m\nred");
-        skipped.record(Path::new(path), &eyre!("line\nbreak"));
-
-        let example = &failure(skipped, 1).skipped[0].examples[0];
-        assert_eq!(example.path, "\u{fffd}\\u{1b}[31m\\nred");
-        assert_eq!(example.message, "line\\nbreak");
+    fn a_message_is_printable_and_bounded() {
+        let error = eyre!("\x1b[31m\n{}", "é".repeat(5_000));
+        let message = ArchiveHostFailure::from_error("host", &error).message;
+        assert!(message.starts_with("\\u{1b}[31m\\né"), "{message}");
+        assert_eq!(message.chars().count(), MAX_MESSAGE_CHARS);
     }
 
     #[test]
@@ -375,19 +292,15 @@ mod tests {
     #[test]
     fn the_summary_can_be_printed() {
         let mut skipped = SkippedEntries::default();
-        for i in 0..7 {
-            let path = format!("share/{i}");
-            skipped.record(Path::new(&path), &from_pool(ErrorKind::NotFound));
+        for _ in 0..7 {
+            skipped.record(&from_pool(ErrorKind::NotFound));
         }
-        skipped.record(Path::new("share/x"), &eyre!("refused"));
+        skipped.record(&eyre!("refused"));
         assert_eq!(
             failure(skipped, 10).to_string(),
             "8 of 10 entries skipped\
              \n  Unreadable content in the pool: 7\
-             \n    share/0\n    share/1\n    share/2\n    share/3\n    share/4\
-             \n    ... and 2 more\
-             \n  Other: 1\
-             \n    share/x (refused)"
+             \n  Other: 1"
         );
     }
 }

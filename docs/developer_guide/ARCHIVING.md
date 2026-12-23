@@ -125,11 +125,9 @@ A host is `Failed` as soon as one entry that should be in its archive is not, wh
 The reason is an `ArchiveHostFailure` (`woodstock.proto`), in one of two forms:
 
 * a global error (lock not obtained, unreadable manifest, …): its message, with its causes;
-* skipped entries: `133 of 45210 entries skipped`, then, for each type of error, their exact number and at most 5 paths. The total counts the entries of the backup, plus the removals attempted in `dir` mode.
+* skipped entries: `133 of 45210 entries skipped`, then their number for each type of error. The total counts the entries of the backup, plus the removals attempted in `dir` mode.
 
-`ArchiveErrorType` (`woodstock-rs/src/archiving/failure.rs`) is only meant for display: nothing is decided from it. **The origin comes first**: whatever fails while reading the pool is wrapped in a `PoolReadError` and classified *Unreadable content in the pool*, so that a missing chunk is not mistaken for a missing path of the destination. The other errors are classified by their `io::ErrorKind`. The ones without a known type are *Other*, and keep their original message.
-
-Since the state of a run is published every second and its event is kept forever, the summary is bounded: long paths and messages are cut in the middle, control characters are escaped, and bytes that are not UTF-8 are replaced. The log has all of them.
+`ArchiveErrorType` (`woodstock-rs/src/archiving/failure.rs`) is only meant for display: nothing is decided from it. **The origin comes first**: whatever fails while reading the pool is wrapped in a `PoolReadError` and classified *Unreadable content in the pool*, so that a missing chunk is not mistaken for a missing path of the destination. The other errors are classified by their `io::ErrorKind`. The ones without a known type are *Other*. The paths and the causes are only in the log of the job.
 
 The same `ArchiveHostFailure` is stored:
 

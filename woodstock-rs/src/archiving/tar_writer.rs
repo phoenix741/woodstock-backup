@@ -27,7 +27,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, warn, Instrument};
 
 use super::archive_reader_worker_count;
-use super::failure::{shown_path, SkippedEntries};
+use super::failure::SkippedEntries;
 use crate::config::{ArchiveFormat, Backup, Backups, BUFFER_SIZE, DEFAULT_CHANNEL_BUFFER_SIZE};
 use crate::manifest::ManifestGuard;
 use crate::proto::ProtobufReader;
@@ -381,9 +381,9 @@ async fn dispatch_entries(
             let archive_path = match guard.check(&share_prefix, &entry) {
                 Ok(archive_path) => archive_path,
                 Err(err) => {
-                    let path = shown_path(&share_prefix, &entry.path());
-                    error!("Skipping {path:?} in archive: {err}");
-                    refused.record(&path, &err.into());
+                    let path = entry.path();
+                    error!("Skipping {path:?} of {share_prefix:?} in archive: {err}");
+                    refused.record(&err.into());
                     continue;
                 }
             };
@@ -527,7 +527,7 @@ fn run_writer(
                 // in `append_entry`), so the run can safely continue, but the
                 // archive lacks this entry: the host is reported as failed.
                 error!("Skipping {archive_path:?} in archive: {err:#}");
-                skipped.record(&archive_path, &err);
+                skipped.record(&err);
             }
             Err(AppendEntryError::StreamCorrupted(err)) => {
                 return Err(err.wrap_err(format!(

@@ -22,7 +22,6 @@ fn main() -> Result<()> {
         // Also part of the progress of an archive run, which is read back from Redis
         .message_attribute("ArchiveHostFailure", "#[derive(serde::Deserialize)]")
         .message_attribute("ArchiveSkippedEntries", "#[derive(serde::Deserialize)]")
-        .message_attribute("ArchiveSkippedExample", "#[derive(serde::Deserialize)]")
         // Configure special serialization for binary fields
         // SHA256 hashes are serialized as hexadecimal strings
         .field_attribute(

@@ -419,7 +419,7 @@ async fn a_host_being_written_by_another_run_is_skipped_and_the_run_goes_on() {
     assert!(server.is_archived(&free));
 
     let (_, end) = server.archive_events().await.pop().unwrap();
-    assert_eq!(end.failed_hosts, std::slice::from_ref(&busy));
+    assert_eq!(end.host_failures[0].hostname, busy);
     let failure = &end.host_failures[0];
     assert_eq!(failure.hostname, busy);
     assert!(
@@ -458,14 +458,12 @@ async fn a_host_with_lost_content_says_why_it_failed_in_the_task_and_in_the_even
             ArchiveErrorType::PoolUnreadable
         );
         assert_eq!(failure.skipped[0].count, 7);
-        assert_eq!(failure.skipped[0].examples.len(), 5);
 
         let mut events = server.archive_events().await;
         let (event, end) = events.pop().unwrap();
         assert_eq!(event.step, EventStep::End as i32);
         assert_eq!(event.status, EventStatus::GenericError as i32);
         assert!(event.error_messages.is_empty(), "the cause is shown once");
-        assert_eq!(end.failed_hosts, std::slice::from_ref(&host));
         assert_eq!(end.host_failures, [failure]);
         assert_eq!(end.job_id, job_id);
         // A run that never ends also gives access to its log.
@@ -746,7 +744,7 @@ async fn cancelling_a_run_frees_its_profile() {
     assert_cancelled(&server.task_state(&running.0).await);
     let (event, end) = server.archive_events().await.pop().unwrap();
     assert_eq!(event.status, EventStatus::Cancelled as i32);
-    assert!(end.failed_hosts.is_empty() && end.host_failures.is_empty());
+    assert!(end.host_failures.is_empty());
     assert_eq!(end.job_id, running.0);
 }
 

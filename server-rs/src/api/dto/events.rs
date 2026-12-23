@@ -109,34 +109,17 @@ pub enum ArchiveErrorType {
     NotFound,
 }
 
-#[derive(SimpleObject, Clone)]
-pub struct ArchiveSkippedExample {
-    pub path: String,
-    /// The original error, only when it has no known type.
-    pub message: Option<String>,
-}
-
-/// The entries of one host missing from its archive for one type of error.
+/// How many entries of one host are missing from its archive for one type of error.
 #[derive(SimpleObject, Clone)]
 pub struct ArchiveSkippedEntries {
     pub error_type: ArchiveErrorType,
     pub count: BigIntScalar,
-    /// A few of them only.
-    pub examples: Vec<ArchiveSkippedExample>,
 }
 impl From<woodstock::ArchiveSkippedEntries> for ArchiveSkippedEntries {
     fn from(skipped: woodstock::ArchiveSkippedEntries) -> Self {
         Self {
             error_type: skipped.error_type().into(),
             count: BigIntScalar(skipped.count),
-            examples: skipped
-                .examples
-                .into_iter()
-                .map(|example| ArchiveSkippedExample {
-                    path: example.path,
-                    message: (!example.message.is_empty()).then_some(example.message),
-                })
-                .collect(),
         }
     }
 }
@@ -158,6 +141,25 @@ impl From<woodstock::ArchiveHostFailure> for ArchiveHostFailure {
     }
 }
 
+/// The failures of an archive event. The versions that did not record the reasons only
+/// wrote the names of the hosts.
+fn host_failures(
+    failures: Vec<woodstock::ArchiveHostFailure>,
+    deprecated_failed_hosts: Vec<String>,
+) -> Vec<ArchiveHostFailure> {
+    if failures.is_empty() {
+        return deprecated_failed_hosts
+            .into_iter()
+            .map(|hostname| ArchiveHostFailure {
+                hostname,
+                message: String::new(),
+                skipped: Vec::new(),
+            })
+            .collect();
+    }
+    failures.into_iter().map(Into::into).collect()
+}
+
 #[derive(SimpleObject, Clone)]
 pub struct EventArchiveInformation {
     #[graphql(name = "profileName")]
@@ -166,8 +168,6 @@ pub struct EventArchiveInformation {
     pub hosts_total: i32,
     #[graphql(name = "hostsDone")]
     pub hosts_done: i32,
-    #[graphql(name = "failedHosts")]
-    pub failed_hosts: Vec<String>,
     #[graphql(name = "fileCount")]
     pub file_count: i32,
     #[graphql(name = "archiveSize")]
@@ -176,7 +176,7 @@ pub struct EventArchiveInformation {
     /// Identifier of the job, to read its log. Not recorded by older versions.
     #[graphql(name = "jobId")]
     pub job_id: Option<String>,
-    /// Empty in the events of older versions, which only have `failedHosts`.
+    /// The hosts that failed. The events of older versions only have their names.
     #[graphql(name = "hostFailures")]
     pub host_failures: Vec<ArchiveHostFailure>,
 }
@@ -296,12 +296,11 @@ impl From<woodstock::Event> for ApplicationEvent {
                     profile_name: a.profile_name,
                     hosts_total: a.hosts_total as i32,
                     hosts_done: a.hosts_done as i32,
-                    failed_hosts: a.failed_hosts,
                     file_count: a.file_count as i32,
                     archive_size: BigIntScalar(a.archive_size),
                     cancelled: a.cancelled,
                     job_id: (!a.job_id.is_empty()).then_some(a.job_id),
-                    host_failures: a.host_failures.into_iter().map(Into::into).collect(),
+                    host_failures: host_failures(a.host_failures, a.deprecated_failed_hosts),
                 }),
             ),
         });
@@ -323,5 +322,18 @@ impl From<woodstock::Event> for ApplicationEvent {
             .into(),
             information,
         }
+    }
+}
+
+#[cfg(test)]
+mod archive_tests {
+    use super::*;
+
+    #[test]
+    fn an_old_archive_event_still_names_its_failed_hosts() {
+        let failures = host_failures(Vec::new(), vec!["web".into()]);
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[0].hostname, "web");
+        assert!(failures[0].message.is_empty());
     }
 }
