@@ -6898,6 +6898,7 @@ dependencies = [
  "rcgen",
  "redis",
  "reqwest 0.13.5",
+ "rsa 0.10.0",
  "rustls",
  "rustls-pemfile",
  "serde",

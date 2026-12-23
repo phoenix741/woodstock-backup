@@ -82,58 +82,6 @@ mod tests {
         assert!(host_server_cert_content.contains("-----END CERTIFICATE-----"));
     }
 
-    /// Test that parse_certificate_params correctly extracts certificate information
-    #[tokio::test]
-    async fn test_parse_certificate_params() {
-        let (service, _temp_dir) = setup_service().await;
-
-        // Generate root CA certificate
-        service.generate_certificate().await.unwrap();
-
-        // Read the generated certificate
-        let ca_cert_path = service.certificate_path().join("rootCA.pem");
-        let cert_pem = fs::read_to_string(&ca_cert_path).await.unwrap();
-
-        // Parse certificate parameters using our optimized method
-        let params = service.parse_certificate_params(&cert_pem).unwrap();
-
-        // Verify extracted parameters
-        assert!(
-            params.is_ca != rcgen::IsCa::NoCa,
-            "Should detect CA certificate"
-        );
-        assert!(
-            params
-                .key_usages
-                .contains(&rcgen::KeyUsagePurpose::KeyCertSign),
-            "CA should have KeyCertSign usage"
-        );
-        assert!(
-            params.serial_number.is_some(),
-            "Should extract serial number"
-        );
-
-        // Verify distinguished name contains expected attributes
-        let dn_entries: Vec<_> = params.distinguished_name.iter().collect();
-        assert!(
-            dn_entries.len() >= 4,
-            "Should have at least 4 DN attributes, found {}",
-            dn_entries.len()
-        );
-
-        // Verify subject alternative names
-        assert!(
-            !params.subject_alt_names.is_empty(),
-            "Should have SAN entries"
-        );
-
-        // Verify validity period is extracted
-        assert!(
-            params.not_after > params.not_before,
-            "Certificate should have valid time range"
-        );
-    }
-
     /// Test that the optimization maintains TypeScript compatibility
     #[tokio::test]
     async fn test_optimization_typescript_compatibility() {
@@ -188,20 +136,6 @@ mod tests {
         assert!(
             load_result.is_err(),
             "Should return error when CA doesn't exist"
-        );
-
-        // Test error handling for invalid certificate content
-        let parse_result = service.parse_certificate_params("invalid certificate content");
-        assert!(
-            parse_result.is_err(),
-            "Should return error for invalid certificate content"
-        );
-
-        // Test with empty string
-        let parse_result = service.parse_certificate_params("");
-        assert!(
-            parse_result.is_err(),
-            "Should return error for empty certificate content"
         );
     }
 }

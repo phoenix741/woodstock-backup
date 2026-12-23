@@ -27,12 +27,13 @@
 //! - Idempotent generation (won't overwrite existing certificates)
 //! - Automatic dependency resolution (generates required CAs automatically)
 
-use eyre::{eyre, Result};
+use eyre::{eyre, Result, WrapErr};
 use rcgen::{
     BasicConstraints, CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa,
-    Issuer, KeyPair, KeyUsagePurpose, SanType,
+    Issuer, KeyPair, KeyUsagePurpose, PublicKeyData, SanType,
 };
-use rustls::pki_types::{pem::PemObject, CertificateDer};
+use rsa::{pkcs1::DecodeRsaPrivateKey, pkcs8::EncodePrivateKey};
+use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -95,6 +96,64 @@ impl CertificateService {
         }
     }
 
+    /// Read a CA private key, in PKCS#8 (this server) or PKCS#1 (former NestJS
+    /// server, whose keys `rcgen` cannot read). PKCS#1 is converted in memory
+    /// only: the file is left as it is.
+    ///
+    /// # Errors
+    /// Returns an error naming the file, never its content, if the key cannot
+    /// be read.
+    async fn load_ca_key_pair(key_path: &Path) -> Result<KeyPair> {
+        let key_pem = fs::read(key_path)
+            .await
+            .wrap_err_with(|| format!("Cannot read CA key {}", key_path.display()))?;
+
+        let parse = || -> Result<KeyPair> {
+            let key = PrivateKeyDer::from_pem_slice(&key_pem)?;
+            let PrivateKeyDer::Pkcs1(pkcs1) = key else {
+                return Ok(KeyPair::try_from(&key)?);
+            };
+            let pkcs8 =
+                rsa::PrivateKey::from_pkcs1_der(pkcs1.secret_pkcs1_der())?.to_pkcs8_der()?;
+            let pkcs8 = PrivatePkcs8KeyDer::from(pkcs8.as_bytes());
+            Ok(KeyPair::try_from(&pkcs8)?)
+        };
+
+        parse().wrap_err_with(|| format!("Invalid CA key {}", key_path.display()))
+    }
+
+    /// Build the issuer of a CA from its files. The issuer name is taken from
+    /// the certificate itself: a chain only verifies if it matches the CA
+    /// subject byte for byte, and the attribute order and string types depend
+    /// on the software that created the CA.
+    ///
+    /// # Errors
+    /// Returns an error naming the file at fault.
+    async fn load_issuer(cert_path: &Path, key_path: &Path) -> Result<Issuer<'static, KeyPair>> {
+        let key_pair = Self::load_ca_key_pair(key_path).await?;
+        let cert_pem = fs::read_to_string(cert_path)
+            .await
+            .wrap_err_with(|| format!("Cannot read CA certificate {}", cert_path.display()))?;
+
+        let invalid_cert = || format!("Invalid CA certificate {}", cert_path.display());
+        let cert_der =
+            CertificateDer::from_pem_slice(cert_pem.as_bytes()).wrap_err_with(invalid_cert)?;
+        let (_, x509) =
+            x509_parser::parse_x509_certificate(&cert_der).wrap_err_with(invalid_cert)?;
+
+        // Signing with another key would succeed and leave on disk certificates
+        // that never verify, and that are never regenerated.
+        if x509.public_key().raw != key_pair.subject_public_key_info() {
+            return Err(eyre!(
+                "CA key {} does not match certificate {}",
+                key_path.display(),
+                cert_path.display()
+            ));
+        }
+
+        Issuer::from_ca_cert_der(&cert_der, key_pair).wrap_err_with(invalid_cert)
+    }
+
     /// Load root CA certificate and create issuer for signing other certificates
     pub async fn load_ca_issuer(&self) -> Result<Issuer<'static, KeyPair>> {
         let cert_path = self.certificate_path.join("rootCA.pem");
@@ -105,16 +164,7 @@ impl CertificateService {
             return Err(eyre!("Root CA does not exist. Generate it first."));
         }
 
-        // Read the key pair
-        let key_pem = fs::read_to_string(&key_path).await?;
-        let key_pair = KeyPair::from_pem(&key_pem)?;
-
-        // Read and parse existing certificate to extract params
-        let cert_pem = fs::read_to_string(&cert_path).await?;
-        let ca_params = self.parse_certificate_params(&cert_pem)?;
-
-        // Create issuer from parsed CA params
-        Ok(Issuer::new(ca_params, key_pair))
+        Self::load_issuer(&cert_path, &key_path).await
     }
 
     /// Create a certificate (self-signed for CA or signed by issuer for others)
@@ -357,16 +407,7 @@ impl CertificateService {
             ));
         }
 
-        // Read the key pair
-        let key_pem = fs::read_to_string(&key_path).await?;
-        let key_pair = KeyPair::from_pem(&key_pem)?;
-
-        // Read and parse existing certificate to extract params
-        let cert_pem = fs::read_to_string(&cert_path).await?;
-        let ca_params = self.parse_certificate_params(&cert_pem)?;
-
-        // Create issuer from parsed host CA params
-        Ok(Issuer::new(ca_params, key_pair))
+        Self::load_issuer(&cert_path, &key_path).await
     }
 
     /// Generate the agent's gRPC server certificate, signed by the host CA
@@ -526,66 +567,6 @@ impl CertificateService {
         self.generate_host_https_certificate(hostname).await?;
 
         Ok(())
-    }
-
-    /// Parse certificate parameters from existing PEM certificate using x509-parser
-    /// This extracts the key information and assumes standard configuration for the rest
-    pub fn parse_certificate_params(&self, cert_pem: &str) -> Result<CertificateParams> {
-        // Parse PEM to DER
-        let cert_der = CertificateDer::from_pem_slice(cert_pem.as_bytes())
-            .map_err(|e| eyre!("Failed to parse PEM certificate: {}", e))?;
-
-        // Use x509-parser to extract certificate information
-        let (_remainder, x509) = x509_parser::parse_x509_certificate(&cert_der)
-            .map_err(|_| eyre!("Failed to parse X.509 certificate"))?;
-
-        // Extract and parse subject common name to determine hostname
-        let subject_cn = x509
-            .tbs_certificate
-            .subject
-            .iter_common_name()
-            .next()
-            .and_then(|attr| attr.as_str().ok())
-            .unwrap_or("unknown");
-
-        // Create new params with extracted hostname
-        let mut params = CertificateParams::new(vec![subject_cn.to_string()])?;
-
-        // Set distinguished name using our standard method
-        params.distinguished_name = Self::create_certificate_attributes(subject_cn);
-
-        // Extract validity period
-        params.not_before = x509.validity().not_before.to_datetime();
-        params.not_after = x509.validity().not_after.to_datetime();
-
-        // Extract serial number
-        params.serial_number = Some(x509.serial.to_bytes_be().into());
-
-        // Determine if this is a CA certificate by checking basic constraints
-        let is_ca = x509
-            .basic_constraints()
-            .ok()
-            .flatten()
-            .map(|bc| bc.value.ca)
-            .unwrap_or(false);
-
-        if is_ca {
-            params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-            params.key_usages = vec![KeyUsagePurpose::KeyCertSign];
-        } else {
-            params.is_ca = IsCa::NoCa;
-            // For end-entity certificates, determine usage based on extensions
-            params.key_usages = vec![
-                KeyUsagePurpose::KeyEncipherment,
-                KeyUsagePurpose::DigitalSignature,
-            ];
-            params.extended_key_usages = vec![
-                ExtendedKeyUsagePurpose::ServerAuth,
-                ExtendedKeyUsagePurpose::ClientAuth,
-            ];
-        }
-
-        Ok(params)
     }
 
     /// Get the certificate path

@@ -106,6 +106,8 @@ tokio-rustls = { version = "0.26", default-features = false, features = [
   "tls12",
 ] }
 x509-parser = "0.18"
+# Reads the PKCS#1 CA keys written by the former NestJS server
+rsa = "^0.10"
 
 # Certificate generation
 rcgen = { version = "0.14", features = ["pem", "x509-parser"] }
@@ -203,4 +205,6 @@ hostname = { workspace = true }
 sysinfo = { workspace = true }
 
 [dev-dependencies]
+# Signature verification of the generated certificates
+x509-parser = { version = "0.18", features = ["verify"] }
 tempfile = "3.27"
