@@ -71,6 +71,7 @@ Contains the application-level server implementation.
   * `workers.rs` : Job executors (`handle_backup`, `handle_restore`, `handle_remove`, `handle_fsck`, …).
   * `storage.rs` : Configuration of the 4 Redis queues (schedule, backup, interactive, maintenance).
   * `producers.rs` : Job enqueue methods (`enqueue_backup_unique`, `enqueue_restore`, …).
+  * `archive_schedule.rs` : Due-ness and wakeup of the archive profiles, called by the scanner loop in `bin/scheduler.rs`.
   * `decision.rs` : `try_schedule_host()` — shared scheduling gate (cooldown, running, due, blackout, fsck lock, reachability) used by both the scanner loop and the event-driven subscriber in `bin/scheduler.rs`.
   * `progress.rs` : Redis Pub/Sub for publishing progress states.
   * `types.rs` : Payload definitions (`BackupQueueJob`, `RestoreJobData`, `MaintenanceJobData`).

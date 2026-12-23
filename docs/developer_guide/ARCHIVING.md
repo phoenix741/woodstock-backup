@@ -69,9 +69,30 @@ Both formats copy bytes **out of** the pool onto external media; they never leav
 
 ## Execution pipeline
 
-1. **`scheduler` binary** — checked on every iteration of the unified dynamic-wakeup scanner loop (`check_and_enqueue_due_archives`, `server-rs/bin/scheduler.rs`), not on a fixed tick: it loads `archiving.yml`, and for each `enabled` profile checks due-ness (`woodstock::utils::cron_due::next_due_at`, comparing the profile's cron schedule against `<jobs_path>/archiving/<profile>.yml`'s recorded `last_run`) — the same function also feeds the scanner's sleep calculation, so it wakes up exactly when a profile becomes due rather than polling. A due profile's host selection is resolved once and fanned into a **single** `ArchiveJobData::Run{profile_name, hostnames}` job covering every selected host (`Producers::enqueue_archive_profile`) — deliberately not one job per host, so a profile drives its destination disk (often removable media) with one write stream at a time instead of seeking across it from N concurrent jobs.
+1. **`scheduler` binary** — checked on every iteration of the unified dynamic-wakeup scanner loop (`check_and_enqueue_due_archives`, `server-rs/src/jobs/archive_schedule.rs`), not on a fixed tick: it loads `archiving.yml`, and for each `enabled` profile checks due-ness (`woodstock::utils::cron_due::next_due_at`, comparing the profile's cron schedule against `<jobs_path>/archiving/<profile>.yml`'s recorded `last_run`) — the same function also feeds the scanner's sleep calculation, so it wakes up exactly when a profile becomes due rather than polling. A due profile's host selection is resolved once and fanned into a **single** `ArchiveJobData::Run{profile_name, hostnames}` job covering every selected host (`Producers::enqueue_archive_profile`) — deliberately not one job per host, so a profile drives its destination disk (often removable media) with one write stream at a time instead of seeking across it from N concurrent jobs. A profile whose run was just enqueued or is in progress is skipped (see [Concurrency](#concurrency)).
 2. **Queue** — a dedicated Apalis/Redis queue (`QueueName::Archive`), separate from backup/restore/maintenance.
-3. **`job_worker` binary** — the `archive-worker` consumes the queue and, inside `handle_archive_run`, archives `hostnames` **sequentially**: for each host it resolves the latest `Completed` backup (explicitly filtering on `BackupStatus::Completed`, not `get_last_backup`/`is_finished()` — those don't exclude `Aborted`/`Failed`), takes a **shared** host lock (`HostLockOperation::Archive` — blocks on a concurrent Backup/Restore/Remove, but multiple archive reads of the same host may run concurrently) for just that host, and dispatches to `tar_writer` or `dir_sync`. A single host failing (no completed backup, lock timeout, write error) is recorded and logged but does not fail the job — the queue's `RetryPolicy` retries a failed job in full, which would re-archive every host that already succeeded, so failures are surfaced through progress (`failedHosts`, below) instead of an `Err` that would trigger a redundant, disk-thrashing retry.
+3. **`job_worker` binary** — the `archive-worker` consumes the queue and, inside `handle_archive_run`, archives `hostnames` **sequentially**: for each host it resolves the latest `Completed` backup (explicitly filtering on `BackupStatus::Completed`, not `get_last_backup`/`is_finished()` — those don't exclude `Aborted`/`Failed`), takes the **exclusive** lock on (destination, host), then a **shared** host lock (`HostLockOperation::Archive` — blocks on a concurrent Backup/Restore/Remove, but multiple archive reads of the same host may run concurrently) for just that host, and dispatches to `tar_writer` or `dir_sync`. A single host failing (no completed backup, lock timeout, write error) is recorded and logged but does not fail the job — the queue's `RetryPolicy` retries a failed job in full, which would re-archive every host that already succeeded, so failures are surfaced through progress (`failedHosts`, below) instead of an `Err` that would trigger a redundant, disk-thrashing retry.
+
+### Concurrency
+
+Two runs writing the same host in the same destination delete and create files under each other (`File exists` / `No such file or directory`). Two independent mechanisms prevent it.
+
+**One run per profile**, with the same protections as the backup of a host (`try_schedule_host`, `handle_backup`):
+
+* *Pause after an enqueue.* The profile stays due until its run ends, because `last_run` is only written then. The scheduler leaves it alone for `retryBackoffAfterSuccessSecs` (5 min by default) after enqueuing it.
+* *Exclusive lock while running* (`ArchivingConfig::lock_run`, a `PoolLockRedis` per profile). The scheduler only looks at it, and pauses for `retryBackoffOnRefusalSecs` (15 min by default) if it is held. `runArchive` is refused, even for a single host. A worker that finds it held for 30s (`LOCK_TTL`) skips its run. A worker that loses it stops its run, which is then retried. The lock of a dead worker expires within 30s.
+* *Due date checked again once the lock is held.* A planned run whose profile is no longer due is skipped. This covers a job enqueued twice because it waited longer than the pause, and a job redelivered by Apalis one hour after a crash while another run took its place. A manual run has `force` set and is not checked.
+
+A skipped run is reported as cancelled, archives nothing and leaves `last_run` alone. `last_run` is written, before the lock is released, when a run ends, when its last attempt fails, or when a planned run is cancelled before it starts. An error before the last attempt does not write it, or the retry would find the profile no longer due.
+
+A manual run is accepted while another run of the profile waits in the queue: they are executed one after the other.
+
+**One writer per (destination, host)** (`with_destination_lock`, `woodstock-rs/src/archiving/destination_lock.rs`). An exclusive `PoolLockRedis`, for every format, taken by `job_worker` and by `ws_console archive run`. It covers what the lock of the profile does not: two profiles sharing a destination, and `ws_console`, which does not go through the queue.
+
+* The destination is resolved to its physical path, so `/mnt/nas`, `/mnt/nas/`, `/mnt/./nas` and a symlink to it are one destination. Two mount points of the same volume are not recognized as such.
+* If the lock is not obtained within 30s (`LOCK_TTL`), this host fails with an explicit message and the run goes on with the next one. Different hosts are still archived in parallel to the same destination.
+* If the lock is lost while writing, the writer is stopped and the host fails.
+* It is always taken after the lock of the profile and **before** the shared host lock. A single order excludes deadlocks, and waiting for a destination does not hold up the backups of the host.
 
 ### Progress
 
@@ -84,7 +105,7 @@ Progress is real and byte-based, not the coarse per-job-status guess used before
 `ws_console archive run <profile> [--host <h>]` runs a profile immediately, regardless of whether it's `enabled` or due. It is the single code path used by:
 
 * an administrator at the CLI,
-* the "Run now" button on the dedicated Archive page (GraphQL `runArchive(profile, host)` mutation — enabled state is intentionally ignored here too, same as the existing "launch backup" button ignores a disabled schedule),
+* the "Run now" button on the dedicated Archive page (GraphQL `runArchive(profile, host)` mutation — enabled state is intentionally ignored here too, same as the existing "launch backup" button ignores a disabled schedule; refused with an explicit error while a run of the profile is in progress, see [Concurrency](#concurrency)),
 * a udev rule triggered by connecting a USB disk:
 
 ```
@@ -98,7 +119,7 @@ There is no device-detection code in Woodstock itself — hotplug and scheduled 
 ## `ws_console archive` subcommands
 
 * `list` — configured profiles plus last-run timestamp (from `<jobs_path>/archiving/<profile>.yml`).
-* `run <profile> [--host <h>]` — manual trigger (see above).
+* `run <profile> [--host <h>]` — manual trigger (see above). Waits up to 30s per host if another run is writing it to the same destination, then reports that host as failed.
 * `diff <profile> <hostname>` — dry-runs a `dir`-mode profile's next sync: prints Add/Modify/Remove without touching the destination.
 * `verify <profile> <hostname>` — recomputes a tar-family archive's SHA-256 and compares it against its `.sha256` file.
 

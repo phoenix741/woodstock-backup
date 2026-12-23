@@ -1,10 +1,12 @@
 use std::sync::Arc;
+use std::time::Duration;
 
 use eyre::Result;
 use serde::{Deserialize, Serialize};
 use tokio::fs::read_to_string;
 use tracing::debug;
 
+use crate::utils::lock_redis::{ArchiveLockOperation, LockOperation, PoolLockRedis, LOCK_TTL};
 use crate::utils::path::list_to_globset;
 
 use super::Configuration;
@@ -135,6 +137,36 @@ impl ArchivingConfig {
     pub async fn get_profile(&self, name: &str) -> Result<Option<ArchiveProfile>> {
         let profiles = self.list_profiles().await?;
         Ok(profiles.into_iter().find(|profile| profile.name == name))
+    }
+
+    /// Takes the exclusive lock a run of the profile `name` holds from start to end.
+    /// `None` if another run still holds it after [`LOCK_TTL`] seconds: the lock of a dead
+    /// worker would have expired by then.
+    ///
+    /// # Errors
+    /// Returns an error if Redis cannot be reached.
+    pub async fn lock_run(&self, name: &str) -> Result<Option<PoolLockRedis>> {
+        PoolLockRedis::new(
+            &self.config.redis_url(),
+            &Self::run_lock(name),
+            LockOperation::Archive(ArchiveLockOperation::RunProfile),
+        )
+        .await?
+        .try_lock_exclusive_wait(Duration::from_secs(LOCK_TTL))
+        .await
+    }
+
+    /// Whether a run of the profile `name` is in progress. A run still waiting in the queue
+    /// does not count.
+    ///
+    /// # Errors
+    /// Returns an error if Redis cannot be reached.
+    pub async fn is_running(&self, name: &str) -> Result<bool> {
+        PoolLockRedis::has_active_lock(&self.config.redis_url(), &Self::run_lock(name)).await
+    }
+
+    fn run_lock(name: &str) -> String {
+        format!("archive-profile:{name}")
     }
 }
 

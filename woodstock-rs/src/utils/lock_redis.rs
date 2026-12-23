@@ -24,6 +24,7 @@ pub enum LockType {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LockOperation {
     Host(HostLockOperation),
+    Archive(ArchiveLockOperation),
     Pool(PoolLockOperation),
     Events,
     File(FileLockOperation),
@@ -38,6 +39,12 @@ pub enum HostLockOperation {
     Restore,
     Remove,
     Archive,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ArchiveLockOperation {
+    RunProfile,
+    WriteDestination,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -74,6 +81,15 @@ impl HostLockOperation {
             Self::Restore => "restore",
             Self::Remove => "remove",
             Self::Archive => "archive",
+        }
+    }
+}
+
+impl ArchiveLockOperation {
+    fn as_str(&self) -> &'static str {
+        match self {
+            Self::RunProfile => "archive_run_profile",
+            Self::WriteDestination => "archive_write_destination",
         }
     }
 }
@@ -121,6 +137,7 @@ impl LockOperation {
     pub fn as_str(&self) -> &str {
         match self {
             Self::Host(operation) => operation.as_str(),
+            Self::Archive(operation) => operation.as_str(),
             Self::Pool(operation) => operation.as_str(),
             Self::Events => "events",
             Self::File(operation) => operation.as_str(),
@@ -144,6 +161,8 @@ impl From<&str> for LockOperation {
             "restore" => Self::Host(HostLockOperation::Restore),
             "remove" => Self::Host(HostLockOperation::Remove),
             "archive" => Self::Host(HostLockOperation::Archive),
+            "archive_run_profile" => Self::Archive(ArchiveLockOperation::RunProfile),
+            "archive_write_destination" => Self::Archive(ArchiveLockOperation::WriteDestination),
             "save_backup" => Self::Pool(PoolLockOperation::SaveBackup),
             "fsck" => Self::Pool(PoolLockOperation::Fsck),
             "execute_cleaning" => Self::Pool(PoolLockOperation::ExecuteCleaning),
@@ -926,6 +945,7 @@ impl PoolLockRedis {
                 Err(e) => {
                     error!("Failed to get Redis connection for heartbeat: {}", e);
                     *lost_flag.lock().await = true;
+                    cancel_token.cancel();
                     return;
                 }
             };
@@ -1792,6 +1812,30 @@ mod tests {
                 operation_name: Some(LockOperation::Pool(PoolLockOperation::Fsck)),
             })
         );
+
+        locked.unlock().await.unwrap();
+    }
+
+    /// Without a heartbeat the lock expires after [`LOCK_TTL`]: whoever holds it must be
+    /// told to stop, as for any other loss.
+    #[test(tokio::test)]
+    async fn test_redis_lock_is_lost_when_the_heartbeat_cannot_connect() {
+        let resource = test_resource("test_heartbeat_unreachable");
+        let mut lock = PoolLockRedis::new(&redis_url(), &resource, "test_heartbeat")
+            .await
+            .unwrap();
+        // The lock itself is taken on the connection already open; only the heartbeat opens
+        // another one.
+        lock.client = Client::open("redis://127.0.0.1:1").unwrap();
+        let locked = lock.lock_exclusive().await.unwrap();
+
+        tokio::time::timeout(
+            Duration::from_secs(LOCK_TTL),
+            locked.cancellation_token().cancelled(),
+        )
+        .await
+        .expect("the holder must be told that the lock is lost");
+        assert!(locked.check_valid().await.is_err());
 
         locked.unlock().await.unwrap();
     }

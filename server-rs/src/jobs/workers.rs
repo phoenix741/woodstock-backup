@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use apalis::prelude::{Attempt, Data, TaskId};
 // plus d'import apalis Error ici, uniquement eyre::Result dans les handlers
-use eyre::{eyre, Result, WrapErr};
+use eyre::{eyre, Result};
 use tracing::instrument;
 
 use super::progress::{
@@ -12,15 +12,15 @@ use super::progress::{
     ProgressUpdate,
 };
 use crate::jobs::state::ApiWorkerState;
-use crate::jobs::storage::enqueue;
+use crate::jobs::storage::{enqueue, MAX_ATTEMPTS};
 use crate::jobs::types::*;
 use chrono::Local;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn, Instrument};
 use woodstock::archiving::{
-    ArchiveHostExecutionState, ArchiveHostState, ArchiveProgressCounters, ArchiveRunStatus,
-    ArchiveState,
+    with_destination_lock, ArchiveHostExecutionState, ArchiveHostState, ArchiveProgressCounters,
+    ArchiveRunStatus, ArchiveState,
 };
 use woodstock::config::{Context, DEFAULT_CHANNEL_BUFFER_SIZE};
 use woodstock::events::{create_event_archive_end, create_event_archive_start};
@@ -37,7 +37,12 @@ use woodstock::server::pool::pool_cleaner_machine::PoolCleanerMachine;
 use woodstock::server::pool::pool_cleaner_state::CleanerState;
 use woodstock::server::progression::BackupProgression;
 use woodstock::statistics::{disk_stats::append_disk_history, instant_stats::get_space};
+use woodstock::utils::cron_due::next_due_at;
 use woodstock::utils::lock_redis::{HostLockOperation, LockOperation, PoolLockRedis, LOCK_TTL};
+
+fn lock_lost_error(profile_name: &str) -> eyre::Report {
+    eyre!("lost the lock on archive profile '{profile_name}' (host likely suspended)")
+}
 
 #[derive(Clone)]
 pub struct JobExecutors {
@@ -128,8 +133,7 @@ impl JobExecutors {
         // A cancel requested while this job was still waiting in the Apalis
         // queue is handled the same way as a running-job cancel: same Redis
         // marker, checked here before any lock/manifest/snapshot exists.
-        let redis_client = redis::Client::open(state.config.redis_url())
-            .wrap_err("Failed to open Redis client for cancel-marker checks")?;
+        let redis_client = state.redis_client.clone();
         if is_cancel_requested(&redis_client, &task_id.to_string())
             .await
             .unwrap_or(false)
@@ -468,8 +472,7 @@ impl JobExecutors {
         // A cancel requested while this job was still waiting in the Apalis
         // queue — same Redis marker as a running-job cancel, checked before
         // any lock/connection exists.
-        let redis_client = redis::Client::open(state.config.redis_url())
-            .wrap_err("Failed to open Redis client for cancel-marker checks")?;
+        let redis_client = state.redis_client.clone();
         if is_cancel_requested(&redis_client, &task_id.to_string())
             .await
             .unwrap_or(false)
@@ -732,8 +735,7 @@ impl JobExecutors {
         );
         let context = Context::default();
 
-        let redis_client = redis::Client::open(state.config.redis_url())
-            .wrap_err("Failed to open Redis client for cancel-marker checks")?;
+        let redis_client = state.redis_client.clone();
         if is_cancel_requested(&redis_client, &task_id.to_string())
             .await
             .unwrap_or(false)
@@ -982,38 +984,71 @@ impl JobExecutors {
     ) -> Result<()> {
         let profile_name = job.profile_name.clone();
         let jobs_path = state.config.path.jobs_path.clone();
+        let last_attempt = attempt.current() >= MAX_ATTEMPTS;
+
+        // One run per profile, waiting for the lock of a dead worker to expire — like
+        // `handle_backup` for a host.
+        let archiving = woodstock::config::ArchivingConfig::new(state.config.clone());
+        let Some(lock) = archiving.lock_run(&profile_name).await? else {
+            warn!(
+                "[{}] Skip archive run: another run of profile '{}' is in progress",
+                task_id, profile_name
+            );
+            self.publish_cancelled_archive(&task_id, &job.hostnames)
+                .await;
+            return Ok(());
+        };
 
         let result = self
-            .handle_archive_run_inner(task_id.clone(), state, job, attempt)
+            .handle_archive_run_inner(
+                task_id.clone(),
+                state,
+                job,
+                attempt,
+                &archiving,
+                lock.cancellation_token(),
+            )
             .await;
 
-        // Persisted here — actual completion of this attempt (success, partial per-host
-        // failure, or a hard error below) — rather than at scheduler enqueue time: advancing
-        // last_run before the job even ran meant a worker crash before pickup silently
-        // skipped the whole cron cycle with no archive ever attempted. Unconditional (not
-        // gated on the result) to preserve the original "attempted this cycle" semantics —
-        // last_run tracks when this profile was last processed, not when it last succeeded;
-        // Apalis's own retry/backoff already governs whether a failed attempt runs again.
-        let new_status = ArchiveRunStatus {
-            last_run: Some(Local::now()),
-        };
-        if let Err(e) = new_status.save(&jobs_path, &profile_name).await {
-            error!(
-                "[{}] Failed to persist run status for archive profile '{}': {e}",
+        // Persisted once the run is over rather than when the scheduler enqueues it: a worker
+        // crash before pickup would silently skip the whole cron cycle. After an error it
+        // waits for the last attempt, or the next ones would find the profile no longer due;
+        // then it does advance, so that a failing profile waits for its next due date.
+        if *result.as_ref().unwrap_or(&last_attempt) {
+            let new_status = ArchiveRunStatus {
+                last_run: Some(Local::now()),
+            };
+            if let Err(e) = new_status.save(&jobs_path, &profile_name).await {
+                error!(
+                    "[{}] Failed to persist run status for archive profile '{}': {e}",
+                    task_id, profile_name
+                );
+            }
+        }
+
+        // Only now that last_run is persisted, or the scheduler could find the profile both
+        // free and still due.
+        if let Err(e) = lock.unlock().await {
+            warn!(
+                "[{}] Failed to release the lock of archive profile '{}': {e}",
                 task_id, profile_name
             );
         }
 
-        result
+        result.map(|_| ())
     }
 
+    /// Returns whether this run counts as the one of its due date: `false` if it was skipped
+    /// before doing anything.
     async fn handle_archive_run_inner(
         &self,
         task_id: TaskId,
         state: Data<Arc<ApiWorkerState>>,
         job: ArchiveRunJobData,
         attempt: Attempt,
-    ) -> Result<()> {
+        archiving: &woodstock::config::ArchivingConfig,
+        lock_lost: &CancellationToken,
+    ) -> Result<bool> {
         info!(
             "[{}] Starting archive run for {} host(s) (profile: {}, attempt: {})",
             task_id,
@@ -1023,9 +1058,8 @@ impl JobExecutors {
         );
 
         let context = Context::default();
+        let redis_client = state.redis_client.clone();
 
-        let redis_client = redis::Client::open(state.config.redis_url())
-            .wrap_err("Failed to open Redis client for cancel-marker checks")?;
         if is_cancel_requested(&redis_client, &task_id.to_string())
             .await
             .unwrap_or(false)
@@ -1037,17 +1071,35 @@ impl JobExecutors {
             let _ = clear_cancel_request(&redis_client, &task_id.to_string()).await;
             self.publish_cancelled_archive(&task_id, &job.hostnames)
                 .await;
-            return Ok(());
+            // Cancelling a planned run gives up this due date.
+            return Ok(!job.force);
         }
 
-        let archiving = woodstock::config::ArchivingConfig::new(state.config.clone());
         let Some(profile) = archiving.get_profile(&job.profile_name).await? else {
             warn!(
                 "[{}] Archive profile '{}' no longer exists, skipping",
                 task_id, job.profile_name
             );
-            return Ok(());
+            return Ok(false);
         };
+
+        // Another run may have ended while this one was waiting in the queue, or before it
+        // was redelivered.
+        if !job.force {
+            let status =
+                ArchiveRunStatus::load(&state.config.path.jobs_path, &profile.name).await?;
+            let now = Local::now();
+            let due_at = next_due_at(&profile.schedule_cron, status.last_run, now)?;
+            if due_at.is_none_or(|due_at| due_at > now) {
+                info!(
+                    "[{}] Skip archive run: profile '{}' is no longer due",
+                    task_id, job.profile_name
+                );
+                self.publish_cancelled_archive(&task_id, &job.hostnames)
+                    .await;
+                return Ok(false);
+            }
+        }
 
         // Resolve upfront which hosts actually have something to archive,
         // and (for `dir` mode, whose per-host max can't come from
@@ -1144,35 +1196,45 @@ impl JobExecutors {
         // started, exactly like the other two job types.
         let (cancel_token, cancel_watcher) =
             spawn_cancel_watcher(redis_client.clone(), task_id.to_string());
+        // Losing the lock of the profile stops the run the same way: another one may own it.
+        let lock_watcher = tokio::spawn({
+            let (lock_lost, cancel_token) = (lock_lost.clone(), cancel_token.clone());
+            async move {
+                lock_lost.cancelled().await;
+                cancel_token.cancel();
+            }
+        });
 
         for (index, (hostname, backup, _host_max)) in resolved_with_max.into_iter().enumerate() {
             run_state.current_host = Some(hostname.clone());
             run_state.host_states[index].execution_state = ArchiveHostExecutionState::InProgress;
             self.publish_archive_progress(&task_id, &run_state).await;
 
-            // Shared lock: reading a host's backups to export them must not
-            // run concurrently with a Backup/Restore/Remove (exclusive) on
-            // the same host, but multiple archive profiles reading the same
-            // host may.
-            let lock_result = PoolLockRedis::new(
-                &redis_url,
-                &hostname,
-                LockOperation::Host(HostLockOperation::Archive),
-            )
-            .await;
-            let lock = match lock_result {
-                Ok(pool_lock) => {
-                    pool_lock
-                        .try_lock_shared_wait(std::time::Duration::from_secs(LOCK_TTL))
-                        .await
-                }
-                Err(e) => Err(e),
-            };
-
             let (host_start_bytes, host_start_files) = counters.snapshot();
 
-            let host_result: Result<Option<u64>> = match lock {
-                Ok(Some(_lock)) => {
+            // Destination lock first, host lock second — see `with_destination_lock`.
+            let host_result: Result<Option<u64>> = with_destination_lock(
+                &redis_url,
+                &profile.destination,
+                &hostname,
+                &cancel_token,
+                |write_token| async {
+                    // Shared lock: reading a host's backups to export them must not
+                    // run concurrently with a Backup/Restore/Remove (exclusive) on
+                    // the same host, but multiple archive profiles reading the same
+                    // host may.
+                    let _host_lock = PoolLockRedis::new(
+                        &redis_url,
+                        &hostname,
+                        LockOperation::Host(HostLockOperation::Archive),
+                    )
+                    .await?
+                    .try_lock_shared_wait(std::time::Duration::from_secs(LOCK_TTL))
+                    .await?
+                    .ok_or_else(|| {
+                        eyre!("could not acquire the shared host lock after {LOCK_TTL}s")
+                    })?;
+
                     let ticker = self.spawn_archive_progress_ticker(
                         &task_id,
                         run_state.clone(),
@@ -1189,20 +1251,19 @@ impl JobExecutors {
                             &hostname,
                             &backup,
                             &counters,
-                            cancel_token.clone(),
+                            write_token,
                         )
                         .await;
                     ticker.abort();
                     result
-                }
-                Ok(None) => {
-                    warn!(
-                        "[{}] Skip archive for host {}: could not acquire shared lock after {}s",
-                        task_id, hostname, LOCK_TTL
-                    );
-                    Err(eyre!("could not acquire shared lock"))
-                }
-                Err(e) => Err(e),
+                },
+            )
+            .await;
+            // A failure, whatever the interrupted writer made of it.
+            let host_result = if lock_lost.is_cancelled() {
+                Err(lock_lost_error(&job.profile_name))
+            } else {
+                host_result
             };
 
             let (total_bytes, total_files) = counters.snapshot();
@@ -1223,7 +1284,7 @@ impl JobExecutors {
             if let Some(size) = run_state.host_states[index].archive_size {
                 run_state.archive_size += size;
             }
-            let was_cancelled = cancel_token.is_cancelled();
+            let was_cancelled = cancel_token.is_cancelled() && !lock_lost.is_cancelled();
             run_state.host_states[index].execution_state = match &host_result {
                 Err(_) if was_cancelled => {
                     // The write error is the cancel itself (see `run_writer`
@@ -1261,8 +1322,12 @@ impl JobExecutors {
                 self.publish_archive_progress(&task_id, &run_state).await;
                 break;
             }
+            if lock_lost.is_cancelled() {
+                break;
+            }
         }
 
+        lock_watcher.abort();
         cancel_watcher.finish().await;
 
         if let Err(e) = create_event_archive_end(
@@ -1294,7 +1359,10 @@ impl JobExecutors {
             );
         }
 
-        Ok(())
+        if lock_lost.is_cancelled() {
+            return Err(lock_lost_error(&job.profile_name));
+        }
+        Ok(true)
     }
 
     /// Archives a single host — tar-family or `dir`, dispatched on

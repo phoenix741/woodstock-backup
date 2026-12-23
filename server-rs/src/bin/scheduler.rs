@@ -23,7 +23,6 @@ use std::{
 };
 use tokio::sync::Mutex;
 use tracing::{debug, info, warn};
-use woodstock::archiving::ArchiveRunStatus;
 use woodstock::config::{
     ArchivingConfig, Configuration, Scheduler, HOST_ONLINE_CHANNEL, HOST_ONLINE_CONSUMER_GROUP,
 };
@@ -31,6 +30,7 @@ use woodstock::server::resolve::HostOnlineEvent;
 use woodstock::utils::cron_due::next_due_at;
 use woodstock_server_rs::{
     jobs::{
+        archive_schedule::{check_and_enqueue_due_archives, next_archive_wakeup},
         decision::{
             get_next_attempt, set_next_attempt, try_schedule_host, SchedulingConfig,
             SchedulingOutcome, Trigger,
@@ -86,7 +86,7 @@ async fn main() -> Result<()> {
     info!("Connecting to Redis at: {}", redis_url);
 
     woodstock::utils::service_registry::register_service(
-        redis_url.clone(),
+        redis_url,
         "scheduler",
         env!("CARGO_PKG_VERSION").to_string(),
     );
@@ -95,7 +95,7 @@ async fn main() -> Result<()> {
 
     // Producers to enqueue jobs when a host, archive profile, or nightly maintenance
     // is found due by the unified scanner loop below.
-    let redis_client = redis::Client::open(redis_url.clone())?;
+    let redis_client = state.redis_client.clone();
     let producers = Arc::new(Mutex::new(Producers::new(
         state.hosts.clone(),
         state.backups.clone(),
@@ -404,12 +404,6 @@ const NIGHTLY_LAST_RUN_KEY: &str = "woodstock:schedule:nightly:last-run";
 /// every scanner iteration (see `check_and_enqueue_nightly`).
 const NIGHTLY_ATTEMPT_KEY: &str = "nightly-maintenance";
 
-/// Cooldown identifier for one archive profile, passed to [`get_next_attempt`]/
-/// [`set_next_attempt`] — see [`NIGHTLY_ATTEMPT_KEY`].
-fn archive_profile_attempt_key(profile_name: &str) -> String {
-    format!("archive-profile:{profile_name}")
-}
-
 async fn get_nightly_last_run(redis_client: &redis::Client) -> Option<DateTime<Local>> {
     let mut con = match woodstock::utils::redis_connection::multiplexed(&redis_client).await {
         Ok(con) => con,
@@ -438,94 +432,6 @@ async fn set_nightly_last_run(redis_client: &redis::Client, at: DateTime<Local>)
         .await
     {
         warn!("Failed to persist nightly last-run: {e}");
-    }
-}
-
-/// Checks every enabled archive profile's due-ness and enqueues a run for those that are
-/// due — the scanner-loop equivalent of the former `cron-archive` Apalis worker's body,
-/// now driven by [`next_due_at`] instead of a fixed 5-minute tick.
-///
-/// A failure to enqueue, or to persist `last_run` after a successful enqueue, records a
-/// cooldown (mirroring `try_schedule_host`'s refusal backoff for hosts) instead of leaving
-/// the profile permanently "due": without it, the next scanner iteration would recompute
-/// the exact same due-ness and retry as fast as `wakeup_floor_secs` until the underlying
-/// failure clears.
-async fn check_and_enqueue_due_archives(
-    archiving_config: &ArchivingConfig,
-    jobs_path: &Path,
-    producers: &Arc<Mutex<Producers>>,
-    redis_client: &redis::Client,
-    scheduling_config: &SchedulingConfig,
-    now: DateTime<Local>,
-) {
-    let profiles = match archiving_config.list_profiles().await {
-        Ok(profiles) => profiles,
-        Err(e) => {
-            warn!("Scanner: failed to load archiving.yml: {e}");
-            return;
-        }
-    };
-
-    for profile in profiles {
-        if !profile.enabled {
-            continue;
-        }
-
-        let attempt_key = archive_profile_attempt_key(&profile.name);
-        if let Some(retry_at) = get_next_attempt(redis_client, &attempt_key).await {
-            if retry_at > now {
-                continue;
-            }
-        }
-
-        let status = ArchiveRunStatus::load(jobs_path, &profile.name)
-            .await
-            .unwrap_or_default();
-
-        let due = match next_due_at(&profile.schedule_cron, status.last_run, now) {
-            Ok(Some(due_at)) => due_at <= now,
-            Ok(None) => false,
-            Err(e) => {
-                warn!("Scanner: skipping archive profile '{}': {e}", profile.name);
-                continue;
-            }
-        };
-
-        if !due {
-            continue;
-        }
-
-        let mut prod = producers.lock().await;
-        match prod
-            .enqueue_archive_profile(archiving_config, &profile.name)
-            .await
-        {
-            Ok(job_ids) => {
-                // last_run is intentionally NOT persisted here: this only records that the
-                // job was successfully handed to Apalis, not that it actually ran — a
-                // worker crash before pickup would otherwise silently skip this profile for
-                // the rest of its cron cycle. It's persisted instead at the job's actual
-                // completion, in `handle_archive_run` (server-rs/src/jobs/workers.rs).
-                if job_ids.is_empty() {
-                    info!(
-                        "Archive profile '{}' due: no host matched its selection, nothing enqueued",
-                        profile.name
-                    );
-                } else {
-                    info!("Archive profile '{}' due: enqueued 1 job", profile.name);
-                }
-            }
-            Err(e) => {
-                tracing::error!("Failed to enqueue archive profile '{}': {e}", profile.name);
-                set_next_attempt(
-                    redis_client,
-                    &attempt_key,
-                    now + ChronoDuration::seconds(scheduling_config.retry_backoff_on_refusal_secs),
-                    scheduling_config,
-                )
-                .await;
-            }
-        }
     }
 }
 
@@ -815,48 +721,12 @@ async fn compute_next_wakeup(
         );
     }
 
-    match archiving_config.list_profiles().await {
-        Ok(profiles) => {
-            for profile in profiles {
-                if !profile.enabled {
-                    continue;
-                }
-                let status = ArchiveRunStatus::load(jobs_path, &profile.name)
-                    .await
-                    .unwrap_or_default();
-                let due_at = match next_due_at(&profile.schedule_cron, status.last_run, now) {
-                    Ok(Some(due_at)) => due_at,
-                    Ok(None) => continue,
-                    Err(e) => {
-                        warn!(
-                            "Scanner: invalid schedule for archive profile '{}': {e}",
-                            profile.name
-                        );
-                        continue;
-                    }
-                };
-
-                let mut candidate = due_at;
-                let mut reason = ScannerWakeupReason::new(ArchiveProfileDue, profile.name.clone());
-                let attempt_key = archive_profile_attempt_key(&profile.name);
-                if let Some(next_attempt) = get_next_attempt(redis_client, &attempt_key).await {
-                    if next_attempt > candidate {
-                        candidate = next_attempt;
-                        reason =
-                            ScannerWakeupReason::new(ArchiveProfileBackoff, profile.name.clone());
-                    }
-                }
-                if candidate < floor {
-                    candidate = floor;
-                    reason =
-                        ScannerWakeupReason::new(ArchiveProfileCappedByFloor, profile.name.clone());
-                }
-                if winner.as_ref().is_none_or(|(cur, _)| candidate < *cur) {
-                    winner = Some((candidate, reason));
-                }
-            }
+    if let Some((candidate, reason)) =
+        next_archive_wakeup(archiving_config, jobs_path, redis_client, now, floor).await
+    {
+        if winner.as_ref().is_none_or(|(cur, _)| candidate < *cur) {
+            winner = Some((candidate, reason));
         }
-        Err(e) => warn!("Scanner: failed to load archiving.yml: {e}"),
     }
 
     let nightly_last_run = get_nightly_last_run(redis_client).await;

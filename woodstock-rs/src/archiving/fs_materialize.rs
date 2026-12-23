@@ -194,13 +194,26 @@ pub async fn remove_entry(path: &Path) -> Result<()> {
         Err(e) => return Err(e.into()),
     };
 
-    if metadata.is_dir() {
-        tokio::fs::remove_dir_all(path).await?;
+    let removed = if metadata.is_dir() {
+        tokio::fs::remove_dir_all(path).await
     } else {
-        tokio::fs::remove_file(path).await?;
-    }
+        tokio::fs::remove_file(path).await
+    };
 
-    Ok(())
+    match removed {
+        // Deleted by someone else since the lookup above: that is the wanted result, as
+        // long as it is `path` itself that is gone and not just something beneath it.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !path_exists(path).await => Ok(()),
+        result => Ok(result?),
+    }
+}
+
+/// Whether something, a dangling symlink included, is present at `path`.
+async fn path_exists(path: &Path) -> bool {
+    !matches!(
+        tokio::fs::symlink_metadata(path).await,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound
+    )
 }
 
 /// A unique temp path in the same directory as `path`, for the temp-write-then-rename
@@ -392,6 +405,59 @@ mod tests {
     fn unix_mode_bits(path: &std::path::Path) -> u32 {
         use std::os::unix::fs::PermissionsExt;
         std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    #[tokio::test]
+    async fn removing_an_absent_path_succeeds() {
+        let tmp = tempfile::tempdir().unwrap();
+        remove_entry(&tmp.path().join("absent")).await.unwrap();
+    }
+
+    /// Two removers of the same path both see it present, then only one of
+    /// them actually deletes it: the wanted result is reached for both.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn removing_a_path_deleted_meanwhile_succeeds() {
+        let tmp = tempfile::tempdir().unwrap();
+        for i in 0..500 {
+            let file = tmp.path().join(format!("file-{i}"));
+            let dir = tmp.path().join(format!("dir-{i}"));
+            std::fs::write(&file, b"x").unwrap();
+            std::fs::create_dir(&dir).unwrap();
+            for path in [file, dir] {
+                let removals = (0..4).map(|_| {
+                    let path = path.clone();
+                    tokio::spawn(async move { remove_entry(&path).await })
+                });
+                for removal in futures::future::join_all(removals).await {
+                    removal.unwrap().unwrap();
+                }
+                assert!(!path.exists());
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_removal_refused_by_the_filesystem_is_an_error() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let parent = tmp.path().join("read-only");
+        std::fs::create_dir(&parent).unwrap();
+        let path = parent.join("file");
+        std::fs::write(&path, b"x").unwrap();
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+        // Permissions do not bind root: nothing to observe in that case.
+        let privileged = std::fs::write(parent.join("probe"), b"").is_ok();
+        let result = remove_entry(&path).await;
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        if !privileged {
+            let error = result.unwrap_err();
+            assert!(error.to_string().contains("Permission denied"), "{error}");
+            assert!(path.exists());
+        }
     }
 
     /// Prevents the regression from ever occurring: a Windows-sourced

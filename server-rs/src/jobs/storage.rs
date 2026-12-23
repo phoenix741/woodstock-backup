@@ -54,7 +54,7 @@ const RETRIES: usize = 3;
 
 /// Total executions of a failing job before it is moved to the dead set.
 /// Apalis would otherwise redeliver it up to 25 times.
-const MAX_ATTEMPTS: usize = RETRIES + 1;
+pub(crate) const MAX_ATTEMPTS: usize = RETRIES + 1;
 
 /// Opens the queue `queue`.
 ///

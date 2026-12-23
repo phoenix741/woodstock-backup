@@ -23,6 +23,9 @@ pub struct ApiWorkerState {
 
     /// Publisher used to push job-progress updates to Redis Pub/Sub.
     pub progress_publisher: ProgressPublisher,
+
+    /// Redis client the job handlers open their connections from.
+    pub redis_client: redis::Client,
 }
 
 impl std::ops::Deref for ApiWorkerState {
@@ -44,7 +47,7 @@ impl ApiWorkerState {
         let (shared, redis_client) = SharedState::new(config.clone()).await?;
 
         let apalis_redis_storage = Arc::new(ApalisRedisStorage::new(&redis_url).await?);
-        let progress_publisher = ProgressPublisher::new(redis_client)
+        let progress_publisher = ProgressPublisher::new(redis_client.clone())
             .await
             .wrap_err("Failed to create ProgressPublisher — is Redis reachable?")?;
 
@@ -52,6 +55,7 @@ impl ApiWorkerState {
             shared,
             apalis_redis_storage,
             progress_publisher,
+            redis_client,
         })
     }
 }

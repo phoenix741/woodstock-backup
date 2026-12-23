@@ -92,18 +92,22 @@ watch(dialog, (isOpen) => {
 const runArchive = async () => {
   dialogState.value = RunDialogState.InProgress;
 
-  const { data, errors } =
-    (await mutate({
-      profile: props.profileName,
-      host: hostOverride.value || null,
-    })) ?? {};
+  try {
+    const { data } =
+      (await mutate({
+        profile: props.profileName,
+        host: hostOverride.value || null,
+      })) ?? {};
 
-  if (data?.runArchive?.jobIds && data.runArchive.jobIds.length > 0) {
-    dialogState.value = RunDialogState.Success;
-    return;
+    if (data?.runArchive.jobIds.length) {
+      dialogState.value = RunDialogState.Success;
+      return;
+    }
+    errorMessage.value = 'No host matched the profile’s selection — nothing was launched.';
+  } catch (error) {
+    // Refused by the server, e.g. because this profile is already running.
+    errorMessage.value = error instanceof Error ? error.message : String(error);
   }
-
-  errorMessage.value = errors?.join(', ') || 'No host matched the profile’s selection — nothing was launched.';
   dialogState.value = RunDialogState.Error;
 };
 </script>

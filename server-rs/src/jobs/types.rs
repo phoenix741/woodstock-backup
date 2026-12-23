@@ -116,6 +116,10 @@ pub struct ArchiveRunJobData {
     /// one destination disk at a time instead of N concurrent jobs seeking
     /// all over it.
     pub hostnames: Vec<String>,
+    /// Run even if the profile is not due: set for a manual run, not for a planned one.
+    /// Absent from the jobs enqueued by older versions.
+    #[serde(default)]
+    pub force: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

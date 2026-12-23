@@ -287,6 +287,39 @@ pub fn safe_share_prefix(share: &str) -> PathBuf {
         .collect()
 }
 
+/// Resolves `path` to the physical path it designates, whatever its spelling: relative,
+/// trailing slash, `.`, `..` or symlinks.
+///
+/// Unlike [`std::fs::canonicalize`], `path` may not exist yet: the missing part is kept as
+/// written, below the physical path of the deepest existing directory.
+///
+/// # Arguments
+///
+/// * `path` - The path to resolve.
+///
+/// # Returns
+///
+/// The absolute physical path.
+pub async fn physical_path(path: &Path) -> PathBuf {
+    let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut resolved = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                resolved.pop();
+            }
+            component => {
+                resolved.push(component);
+                if let Ok(physical) = tokio::fs::canonicalize(&resolved).await {
+                    resolved = physical;
+                }
+            }
+        }
+    }
+    resolved
+}
+
 /// Filter all value to return only unique values
 ///
 /// # Arguments
@@ -305,6 +338,53 @@ pub fn unique<T: Eq + Hash + Clone>(iterable: impl IntoIterator<Item = T>) -> Ve
 #[cfg(test)]
 mod tests {
     use std::path::Path;
+
+    #[tokio::test]
+    async fn test_physical_path_ignores_the_spelling_and_accepts_a_missing_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        // The temporary directory may itself be behind a symlink.
+        let root = tmp.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join("disk")).unwrap();
+
+        for (spelling, expected) in [
+            ("disk", "disk"),
+            ("disk/", "disk"),
+            ("./other/../disk/.", "disk"),
+            ("disk/not/created", "disk/not/created"),
+            ("disk/not/./created//gone/../", "disk/not/created"),
+        ] {
+            assert_eq!(
+                super::physical_path(&root.join(spelling)).await,
+                root.join(expected),
+                "{spelling}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_physical_path_follows_symlinks_before_parent_directories() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("disk/deep")).unwrap();
+        symlink(root.join("disk/deep"), root.join("link")).unwrap();
+        symlink(root.join("gone"), root.join("dangling")).unwrap();
+
+        for (spelling, expected) in [
+            ("link", "disk/deep"),
+            ("link/new", "disk/deep/new"),
+            ("link/../new", "disk/new"),
+            ("dangling", "dangling"),
+        ] {
+            assert_eq!(
+                super::physical_path(&root.join(spelling)).await,
+                root.join(expected),
+                "{spelling}"
+            );
+        }
+    }
 
     // Test vec_to_path and path_to_vec
     #[test]

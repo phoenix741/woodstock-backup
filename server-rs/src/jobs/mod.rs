@@ -1,5 +1,6 @@
 //! Jobs module: définitions, exécuteurs (workers) et producteurs (enqueue)
 
+pub mod archive_schedule;
 pub mod config;
 pub mod decision;
 pub mod layers;
