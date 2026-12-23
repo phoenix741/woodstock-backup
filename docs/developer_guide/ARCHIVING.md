@@ -92,9 +92,9 @@ A run that is cancelled, fails or crashes before step 5 leaves the previous arch
 
 #### Shares placed in one another
 
-With the shares `/` and `/home`, both are written in the same tree. `/` never removes anything at or below the root of `/home`, which removes its own files. So when `/home` stops being a part of `/` to become a share of its own, its files stay in place.
+With the shares `/` and `/home`, both are written in the same tree. What is below the root of `/home` belongs to `/home`: `/` neither writes nor removes it, even if its manifest has entries there. So a file excluded from `/home` is not in the mirror, although `/` has it (the tar family has both). And when `/home` stops being a part of `/` to become a share of its own, its files stay in place.
 
-A file of `/home` that left the source between the last archive made through `/` and the first one of the new share is known by neither of them: it stays in the mirror and has to be deleted by hand.
+A file of `/home` that was archived through `/` and that the new share does not have, because it left the source in between or is excluded from it, is known by neither of them: it stays in the mirror and has to be deleted by hand.
 
 ### Confinement
 

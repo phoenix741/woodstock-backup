@@ -267,7 +267,8 @@ async fn apply_changes(
             break;
         }
         match layout.check(&change.manifest) {
-            Ok(path) => {
+            Ok(None) => {} // written by a deeper share
+            Ok(Some(path)) => {
                 if !lanes.dispatch(MaterializeTask { path, change }).await {
                     break;
                 }
@@ -603,17 +604,20 @@ async fn sync_share(
         .chain(previous)
         .collect::<Vec<_>>();
     let checked_dir = host_dir.clone();
-    let not_replaced = spawn_blocking(move || {
-        previous
+    let (layout, not_replaced) = spawn_blocking(move || {
+        let not_replaced = previous
             .into_iter()
             .filter(|entry| layout.is_still_there(entry, &checked_dir))
-            .collect::<Vec<_>>()
+            .collect::<Vec<_>>();
+        (layout, not_replaced)
     })
     .await?;
 
-    let survivors = backup_manifest
-        .read_manifest_entries()
-        .filter(|entry| future::ready(!totals.failed.contains_key(&entry.path())));
+    let survivors = backup_manifest.read_manifest_entries().filter(|entry| {
+        let written_here =
+            !layout.is_left_to_deeper_share(entry) && !totals.failed.contains_key(&entry.path());
+        future::ready(written_here)
+    });
     let left_in_place = not_replaced.into_iter().chain(totals.not_removed.drain(..));
     save_archive_manifest(
         host_dir,
@@ -693,7 +697,7 @@ fn planned_changes<'a>(
             while let Some(change) = changes.next().await {
                 let checked = match change.entry_type {
                     EntryType::Remove => layout.check_removal(&change.manifest),
-                    _ => layout.check(&change.manifest).map(Some),
+                    _ => layout.check(&change.manifest),
                 };
                 match checked {
                     Ok(Some(_)) => yield change,

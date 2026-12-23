@@ -530,6 +530,57 @@ async fn a_share_does_not_divert_another_one() {
     }
 }
 
+/// What is below the root of `/home` belongs to `/home`: `/` does not write it, even when
+/// the two shares disagree, whichever of them comes first.
+#[tokio::test]
+async fn a_nested_share_owns_what_is_below_its_root() {
+    for order in [["/", "/home"], ["/home", "/"]] {
+        let host = Fixture::new();
+        let outside = host.outside();
+        let in_home = vec![dir("x"), host.file("x/file", b"content").await, dir("user")];
+        let in_root = vec![
+            dir("etc"),
+            dir("home"),
+            symlink("home/x", &outside),
+            // Excluded from `/home`: written by `/`, nobody would ever remove it.
+            host.file("home/user/excluded", b"excluded").await,
+        ];
+        let shares = order.map(|share| match share {
+            "/" => (share, in_root.clone()),
+            _ => (share, in_home.clone()),
+        });
+        let backup = host.backup_shares(shares.to_vec()).await;
+        let root = host.destination().join(HOST);
+
+        let planned = diff_host_dir_archive(&host.backups, HOST, &backup, &host.destination())
+            .await
+            .unwrap();
+        assert_eq!(planned.len(), 5, "{order:?}: {planned:?}");
+
+        assert_eq!(counts(&host.sync(&backup).await), (5, 0, 0, 0), "{order:?}");
+        assert_eq!(
+            tree(&root.join("home")),
+            ["user d", "x d", "x/file f:content"],
+            "{order:?}"
+        );
+        assert_eq!(counts(&host.sync(&backup).await), (0, 0, 0, 0), "{order:?}");
+
+        // `/home` is no longer a share: `/` writes what it had left to it.
+        let backup = host.backup_shares(vec![("/", in_root)]).await;
+        assert_eq!(counts(&host.sync(&backup).await), (2, 0, 0, 0), "{order:?}");
+        assert_eq!(
+            tree(&root.join("home")),
+            [
+                "user d".to_string(),
+                "user/excluded f:excluded".to_string(),
+                format!("x l:{}", outside.display()),
+            ],
+            "{order:?}"
+        );
+        host.assert_outside_untouched();
+    }
+}
+
 /// The share `/` is written beside the archive manifests of the host.
 #[tokio::test]
 async fn a_share_does_not_replace_an_archive_manifest() {
