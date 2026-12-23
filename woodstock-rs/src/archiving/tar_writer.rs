@@ -28,7 +28,6 @@ use tracing::{debug, error, warn, Instrument};
 
 use super::archive_reader_worker_count;
 use super::failure::{shown_path, SkippedEntries};
-use super::pool_content::{check_pool_content, PoolReadError};
 use crate::config::{ArchiveFormat, Backup, Backups, BUFFER_SIZE, DEFAULT_CHANNEL_BUFFER_SIZE};
 use crate::manifest::ManifestGuard;
 use crate::proto::ProtobufReader;
@@ -289,14 +288,21 @@ fn has_body(entry: &FileManifest) -> bool {
 /// message on the channel so the writer (which owns the tar stream) decides
 /// what it means, exactly like a successful chunk.
 ///
-/// The chunks are all looked up first: one that is missing in the middle of the
-/// file would otherwise only be noticed once the beginning is in the archive.
+/// The chunks of a long file are all looked up first: one that is missing in the middle
+/// would otherwise only be noticed once the beginning is in the archive.
 async fn stream_body(
     entry: &FileManifest,
     pool_path: &Path,
     body_tx: mpsc::Sender<std::io::Result<Bytes>>,
 ) {
-    if let Err(err) = check_pool_content(entry, pool_path).await {
+    // A file of a single chunk fails before anything of it is written: only the longer ones
+    // have to be looked up first.
+    let checked = if entry.chunks.len() > 1 {
+        entry.check_chunks_stored(pool_path).await
+    } else {
+        entry.check_chunks_backed_up()
+    };
+    if let Err(err) = checked {
         let _ = body_tx.send(Err(err)).await;
         return;
     }
@@ -885,8 +891,7 @@ fn append_entry<W: std::io::Write>(
             // run. `fill_buf` doesn't consume anything, so the peeked bytes
             // are still there for `append_data` below to read normally.
             if let Err(err) = std::io::BufRead::fill_buf(&mut counting_reader) {
-                // Whatever the reader sends comes from the pool.
-                return Err(AppendEntryError::Skipped(PoolReadError::from(err).into()));
+                return Err(AppendEntryError::Skipped(err.into()));
             }
 
             header.set_entry_type(TarEntryType::Regular);

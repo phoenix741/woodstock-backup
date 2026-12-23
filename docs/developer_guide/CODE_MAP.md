@@ -33,7 +33,7 @@ This is the foundation of the project. It contains no executable binary (except 
   * `confined_dir.rs` : `ConfinedDir`, file operations that never leave a directory.
   * `destination_lock.rs` : one writer per (destination, host).
   * `host.rs` : `archive_host`, the archive of one host in any format, shared by `job_worker` and `ws_console`.
-  * `failure.rs` / `pool_content.rs` : why a host is failed, by type of error (see `ARCHIVING.md`, "Failures").
+  * `failure.rs` : why a host is failed, by type of error (see `ARCHIVING.md`, "Failures").
 * `src/config/` : **Configuration structures and metadata management**.
   * `Configuration` / `ConfigurationPath` (paths — overridable via environment variables).
   * `Backups` / `Hosts` (accessors for host/backup metadata).

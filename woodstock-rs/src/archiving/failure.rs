@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 use eyre::Report;
 
-use super::pool_content::PoolReadError;
+use crate::manifest::PoolReadError;
 use crate::{ArchiveErrorType, ArchiveHostFailure, ArchiveSkippedEntries, ArchiveSkippedExample};
 
 /// Paths kept for each type of error.
@@ -29,7 +29,15 @@ impl ArchiveErrorType {
     /// missing path if it comes from the destination.
     #[must_use]
     pub fn of(error: &Report) -> Self {
-        if error.chain().any(|cause| cause.is::<PoolReadError>()) {
+        let from_pool = |error: &io::Error| {
+            error
+                .get_ref()
+                .is_some_and(|cause| cause.is::<PoolReadError>())
+        };
+        if error
+            .chain()
+            .any(|cause| cause.downcast_ref::<io::Error>().is_some_and(from_pool))
+        {
             return Self::PoolUnreadable;
         }
         let Some(error) = error
@@ -235,7 +243,12 @@ mod tests {
     }
 
     fn from_pool(kind: ErrorKind) -> Report {
-        Report::new(PoolReadError::from(Error::from(kind))).wrap_err("while copying")
+        let cause = Error::from(kind);
+        let error = PoolReadError::Chunk {
+            hash: "ab".into(),
+            cause,
+        };
+        Report::new(Error::new(kind, error)).wrap_err("while copying")
     }
 
     fn failure(skipped: SkippedEntries, total: u64) -> ArchiveHostFailure {

@@ -16,7 +16,6 @@ pub mod failure;
 pub mod fs_materialize;
 mod host;
 mod mirror_layout;
-mod pool_content;
 pub mod state;
 pub mod tar_writer;
 

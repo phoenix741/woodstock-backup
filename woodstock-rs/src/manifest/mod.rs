@@ -35,5 +35,6 @@ pub use core::{Manifest, ManifestChunk};
 pub(crate) use diff::{compare_index_with_manifest, ManifestChange};
 pub use diff::{generate_compare_stream, generate_compare_stream_from_manifests};
 pub use file_manifest::FileManifestLight;
+pub use file_manifest_reader::PoolReadError;
 pub use index_manifest_model::{IndexFileEntry, IndexManifest, PathManifest};
 pub use path_guard::{ManifestGuard, RefusedPath};
