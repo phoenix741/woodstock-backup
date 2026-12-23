@@ -3,7 +3,6 @@
 //! These services ensure that REST and GraphQL APIs return identical data
 //! by providing a shared business logic layer.
 
-pub mod archive_logs;
 pub mod backups;
 pub mod certificate;
 pub mod files;

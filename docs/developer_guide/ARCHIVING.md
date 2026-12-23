@@ -182,10 +182,11 @@ Progress is real and byte-based, not the coarse per-job-status guess used before
 | `GET /api/archive-jobs/{job_id}/log/archive.error.log` | Warnings and errors |
 | `GET /api/archive-jobs/{job_id}/log/archive.log` | Everything |
 
-* Administrators only. The id must be a ULID in its canonical form (400 otherwise), and the `archive-` prefix is added by the server, so the logs of the other kinds of jobs cannot be reached. A link is not followed.
-* By default only the last megabyte is returned, from the beginning of a line. The header `x-log-truncated` tells if something is missing, and `x-log-size` is the size of the whole file.
+* Administrators only. The id must be a ULID in its canonical form (400 otherwise), and the `archive-` prefix is added by the server, so the logs of the other kinds of jobs cannot be reached.
+* By default only the last megabyte is returned, from the beginning of a line, after a first line that says so.
 * `?download=true` streams the whole file.
-* 404 if the file does not exist or was deleted.
+* 404, with a sentence in plain text, if the file does not exist or was deleted.
+* The files are read by the same code as the logs of the backups (`server-rs/src/api/handlers/log_file.rs`), and displayed by the same component of the interface.
 
 The content comes partly from the agents (paths): it is served as `text/plain` with `nosniff`, and displayed as text.
 

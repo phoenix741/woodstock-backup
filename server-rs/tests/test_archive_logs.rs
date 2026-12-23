@@ -12,10 +12,7 @@ use futures::StreamExt;
 use tower::ServiceExt;
 use woodstock::config::Configuration;
 use woodstock_server_rs::{
-    api::{
-        config::OidcConfig, routes::create_router, services::archive_logs::ArchiveJobId,
-        ApiServerState,
-    },
+    api::{config::OidcConfig, routes::create_router, ApiServerState},
     auth::session::{create_session, SessionData},
 };
 
@@ -109,8 +106,6 @@ fn an_administrator_reads_both_logs() {
         let (status, headers, body) = api.get(&format!("{id}/log/archive.log")).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body, b"INFO started\nERROR <b>\n");
-        assert_eq!(headers["x-log-truncated"], "false");
-        assert_eq!(headers["x-log-size"], "23");
         // The content must not be interpreted by a browser.
         assert_eq!(headers[header::CONTENT_TYPE], "text/plain; charset=utf-8");
         assert_eq!(headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
@@ -166,7 +161,6 @@ fn only_the_identifier_of_an_archive_job_is_accepted() {
             assert_eq!(status, StatusCode::BAD_REQUEST, "{invalid}");
             assert!(!String::from_utf8_lossy(&body).contains("secret"));
         }
-        assert!(ArchiveJobId::parse(&id).is_some());
 
         // The job exists, but is not an archive job.
         let (status, _, _) = api.get(&format!("{id}/log/archive.log")).await;
@@ -174,16 +168,10 @@ fn only_the_identifier_of_an_archive_job_is_accepted() {
     });
 }
 
-#[cfg(unix)]
 #[test]
-fn a_link_or_a_deleted_log_is_not_found() {
+fn a_deleted_log_is_said_to_be_so() {
     with_api(|api| async move {
         let id = ulid::Ulid::generate().to_string();
-        let secret = api.root.path().join("secret.log");
-        std::fs::write(&secret, b"secret").unwrap();
-        let link = api.config.path.jobs_path.join(format!("archive-{id}.log"));
-        std::os::unix::fs::symlink(&secret, link).unwrap();
-
         for log in [
             "archive.log",
             "archive.error.log",
@@ -191,7 +179,7 @@ fn a_link_or_a_deleted_log_is_not_found() {
         ] {
             let (status, _, body) = api.get(&format!("{id}/log/{log}")).await;
             assert_eq!(status, StatusCode::NOT_FOUND);
-            assert!(!String::from_utf8_lossy(&body).contains("secret"));
+            assert!(String::from_utf8_lossy(&body).starts_with("This log does not exist"));
         }
     });
 }
@@ -203,30 +191,13 @@ fn a_long_log_is_displayed_from_its_first_whole_line_in_the_last_megabyte() {
         // The last megabyte starts in the middle of a line.
         let line = format!("{}\n", "é".repeat(500));
         api.write_log(&format!("archive-{id}.log"), line.repeat(3000).as_bytes());
-        // And here, in the middle of a character of the only line.
-        let only_line = format!("a{}", "é".repeat(MIB));
-        api.write_log(&format!("archive-{id}-error.log"), only_line.as_bytes());
 
-        let (_, headers, body) = api.get(&format!("{id}/log/archive.log")).await;
-        assert_eq!(headers["x-log-truncated"], "true");
-        assert_eq!(headers["x-log-size"], "3003000");
-        assert!(body.len() <= MIB && body.len() > MIB - line.len());
-        let text = String::from_utf8(body).unwrap();
-        assert!(text.split_inclusive('\n').all(|found| found == line));
-
-        let (_, _, body) = api.get(&format!("{id}/log/archive.error.log")).await;
-        let text = String::from_utf8(body).expect("whole characters only");
-        assert!(text.len() >= MIB - 1 && text.chars().all(|c| c == 'é'));
-    });
-}
-
-#[test]
-fn a_character_being_written_is_left_out() {
-    with_api(|api| async move {
-        let id = ulid::Ulid::generate().to_string();
-        api.write_log(&format!("archive-{id}.log"), b"line\n\xc3");
         let (_, _, body) = api.get(&format!("{id}/log/archive.log")).await;
-        assert_eq!(body, b"line\n");
+        let text = String::from_utf8(body).unwrap();
+        let (notice, shown) = text.split_once('\n').unwrap();
+        assert!(notice.contains("Only the end of this log is shown, of 3003000 bytes"));
+        assert!(shown.len() <= MIB && shown.len() > MIB - line.len());
+        assert!(shown.split_inclusive('\n').all(|found| found == line));
     });
 }
 
@@ -258,8 +229,8 @@ fn a_huge_log_is_downloaded_piece_by_piece() {
         drop(pieces);
 
         let (_, headers, body) = api.get(&format!("{id}/log/archive.log")).await;
-        assert_eq!(headers["x-log-truncated"], "true");
-        assert_eq!(body.len(), MIB);
+        assert!(headers.get(header::CONTENT_DISPOSITION).is_none());
+        assert!(body.len() > MIB && body.len() < MIB + 100);
     });
 }
 

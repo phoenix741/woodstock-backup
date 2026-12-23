@@ -10,14 +10,14 @@
           <td>Hosts</td>
           <td class="text-right">{{ information.hostsDone }} / {{ information.hostsTotal }}</td>
         </tr>
-        <tr v-if="information.failedHosts.length">
+        <tr v-if="information.hostFailures.length">
           <td>Failed hosts</td>
           <td class="text-right">
             <v-tooltip location="bottom">
               <template #activator="{ props: tooltipProps }">
-                <span v-bind="tooltipProps">{{ toNumber(information.failedHosts.length) }}</span>
+                <span v-bind="tooltipProps">{{ toNumber(information.hostFailures.length) }}</span>
               </template>
-              <div v-for="hostname in information.failedHosts" :key="hostname">{{ hostname }}</div>
+              <div v-for="failure in information.hostFailures" :key="failure.hostname">{{ failure.hostname }}</div>
             </v-tooltip>
           </td>
         </tr>
@@ -38,7 +38,7 @@
   </v-card>
 
   <v-card
-    v-for="failure in information.hostFailures"
+    v-for="failure in explainedFailures"
     :key="failure.hostname"
     variant="tonal"
     rounded="lg"
@@ -63,9 +63,14 @@ import filesize from '@/utils/filesize';
 import { toNumber } from '../hosts/hosts.utils';
 import ArchiveHostFailure from '../archiving/ArchiveHostFailure.vue';
 import ArchiveLog from '../archiving/ArchiveLog.vue';
+import { ArchiveHostFailureFragment } from '../archiving/archiveFailure.fragment';
 import { EventArchiveInformationFragment } from './events.fragment';
 
 const props = defineProps<{ information: FragmentType<typeof EventArchiveInformationFragment> }>();
 
 const information = computed(() => useFragment(EventArchiveInformationFragment, props.information));
+// The older events only name the failed hosts: nothing more to show than the row above.
+const explainedFailures = computed(() =>
+  information.value.hostFailures.filter((failure) => useFragment(ArchiveHostFailureFragment, failure).message !== ''),
+);
 </script>

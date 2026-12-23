@@ -7,10 +7,6 @@ export const ArchiveHostFailureFragment = graphql(/* GraphQL */ `
     skipped {
       errorType
       count
-      examples {
-        path
-        message
-      }
     }
   }
 `);
