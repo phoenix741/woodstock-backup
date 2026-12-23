@@ -97,17 +97,25 @@ fn sanitize_filename(s: &str) -> String {
 ///
 /// The paths of a manifest are chosen by the agent, which may be compromised, and the
 /// archive is extracted on a machine that may be a Windows one: no name may lead the
-/// extraction out of its directory.
+/// extraction out of its directory. A name that only Windows reads differently is valid
+/// elsewhere: it is renamed, so that the file is not lost.
 fn zip_entry_name(path: &FsPath) -> Option<PathBuf> {
     let name = relative_path(path).ok()?;
-    let mut parts = name.iter().map(|part| part.to_string_lossy()).peekable();
-    // `C:` in front is a drive for Windows.
-    let drive = parts.peek().is_some_and(
-        |first| matches!(first.as_bytes(), [letter, b':', ..] if letter.is_ascii_alphabetic()),
-    );
-    // Windows drops the trailing dots and spaces: `.. ` could be `..`.
-    let parent = parts.any(|part| part.trim_end_matches(['.', ' ']).is_empty());
-    (!drive && !parent).then_some(name)
+    let parts = name.iter().enumerate().map(|(index, part)| {
+        let text = part.to_string_lossy();
+        // Windows drops the trailing dots and spaces: `.. ` could be `..`.
+        if text.trim_end_matches(['.', ' ']).is_empty() {
+            return "_".repeat(text.len()).into();
+        }
+        // `C:` in front is a drive for Windows.
+        match text.as_bytes() {
+            [letter, b':', ..] if index == 0 && letter.is_ascii_alphabetic() => {
+                text.replacen(':', "_", 1).into()
+            }
+            _ => part.to_os_string(),
+        }
+    });
+    Some(parts.collect())
 }
 
 /// Download an archive (ZIP) of selected files
@@ -258,16 +266,24 @@ mod tests {
 
     #[test]
     fn a_name_cannot_lead_out_of_the_extraction_directory() {
-        for hostile in [
-            "../x",
-            "a/../../x",
-            "/etc/passwd",
-            "..\\..\\x",
-            "C:/Windows/x",
-            "c:x",
-            "a/.. /x",
-        ] {
+        for hostile in ["../x", "a/../../x", "/etc/passwd", "..\\..\\x"] {
             assert_eq!(zip_entry_name(&path(hostile)), None, "{hostile}");
+        }
+    }
+
+    #[test]
+    fn a_name_that_windows_reads_differently_is_renamed() {
+        for (name, renamed) in [
+            ("C:/Windows/x", "C_/Windows/x"),
+            ("c:x", "c_x"),
+            ("a/.. /x", "a/___/x"),
+            ("a/...", "a/___"),
+        ] {
+            assert_eq!(
+                zip_entry_name(&path(name)),
+                Some(PathBuf::from(renamed)),
+                "{name}"
+            );
         }
     }
 
