@@ -134,6 +134,10 @@ Key rules:
 
 ## Agent skills
 
+### Implementing tickets
+
+Definition of done for `/implement`: a pull request is open on Gitea, from a branch named `feature/<ticket number>` (bugs included, e.g. `feature/143`), with a body written with the `pr` skill. A local commit is not done. Pushing the branch and opening the PR are part of the task; merging is not.
+
 ### Issue tracker
 
 Issues and specs live in Gitea (`ShadowareOrg/woodstock-backup` on gogs.shadoware.org), accessed through the `mcp__gitea__*` tools. See `docs/agents/issue-tracker.md`.
