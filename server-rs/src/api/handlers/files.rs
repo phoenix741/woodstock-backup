@@ -10,11 +10,13 @@ use axum::{
     Json,
 };
 use futures_util::io::AsyncWriteExt as FuturesAsyncWriteExt;
+use std::path::{Path as FsPath, PathBuf};
 use tokio::io::duplex;
 use tokio::io::AsyncReadExt;
 use tokio_util::io::ReaderStream;
-use tracing::{debug, Instrument};
+use tracing::{debug, warn, Instrument};
 // removed unused tracing_subscriber::field::debug import
+use woodstock::manifest::path_guard::relative_path;
 use woodstock::utils::path::{path_to_vec, unmangle, unmangle_buffer, unmangle_path}; // for read_to_end on AsyncRead/AsyncBufRead
                                                                                      // PathManifest trait not required; we read last_modified from stats
 
@@ -91,6 +93,31 @@ fn sanitize_filename(s: &str) -> String {
         .collect()
 }
 
+/// The name of a file in the archive, or `None` if it has to be left out.
+///
+/// The paths of a manifest are chosen by the agent, which may be compromised, and the
+/// archive is extracted on a machine that may be a Windows one: no name may lead the
+/// extraction out of its directory. A name that only Windows reads differently is valid
+/// elsewhere: it is renamed, so that the file is not lost.
+fn zip_entry_name(path: &FsPath) -> Option<PathBuf> {
+    let name = relative_path(path).ok()?;
+    let parts = name.iter().enumerate().map(|(index, part)| {
+        let text = part.to_string_lossy();
+        // Windows drops the trailing dots and spaces: `.. ` could be `..`.
+        if text.trim_end_matches(['.', ' ']).is_empty() {
+            return "_".repeat(text.len()).into();
+        }
+        // `C:` in front is a drive for Windows.
+        match text.as_bytes() {
+            [letter, b':', ..] if index == 0 && letter.is_ascii_alphabetic() => {
+                text.replacen(':', "_", 1).into()
+            }
+            _ => part.to_os_string(),
+        }
+    });
+    Some(parts.collect())
+}
+
 /// Download an archive (ZIP) of selected files
 #[utoipa::path(
     get,
@@ -165,11 +192,17 @@ pub async fn download_archive(
                     debug!("Added");
 
                     let manifest_path = manifest.path();
-                    let rel = path_to_vec(
+                    let Some(rel) = zip_entry_name(
                         manifest_path
                             .strip_prefix(&subpath_c)
                             .unwrap_or(manifest_path.as_path()),
-                    );
+                    ) else {
+                        warn!(
+                            "Leaving {manifest_path:?} of {name_c} out of the archive: unsafe path"
+                        );
+                        continue;
+                    };
+                    let rel = path_to_vec(&rel);
 
                     let reader = manifest.open_from_pool(&pool_path);
 
@@ -215,4 +248,49 @@ pub async fn download_archive(
         .body(body)
         .map_err(|e| crate::api::ApiError::InternalServerError(e.to_string()))?;
     Ok(resp)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use woodstock::FileManifest;
+
+    /// The path of a manifest entry, as the download reads it.
+    fn path(bytes: &str) -> PathBuf {
+        FileManifest {
+            path: bytes.as_bytes().to_vec(),
+            ..Default::default()
+        }
+        .path()
+    }
+
+    #[test]
+    fn a_name_cannot_lead_out_of_the_extraction_directory() {
+        for hostile in ["../x", "a/../../x", "/etc/passwd", "..\\..\\x"] {
+            assert_eq!(zip_entry_name(&path(hostile)), None, "{hostile}");
+        }
+    }
+
+    #[test]
+    fn a_name_that_windows_reads_differently_is_renamed() {
+        for (name, renamed) in [
+            ("C:/Windows/x", "C_/Windows/x"),
+            ("c:x", "c_x"),
+            ("a/.. /x", "a/___/x"),
+            ("a/...", "a/___"),
+        ] {
+            assert_eq!(
+                zip_entry_name(&path(name)),
+                Some(PathBuf::from(renamed)),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_ordinary_name_is_kept() {
+        for name in ["a/b", "..hidden", "logs/12:00", "a b./c"] {
+            assert_eq!(zip_entry_name(&path(name)), Some(path(name)), "{name}");
+        }
+    }
 }
