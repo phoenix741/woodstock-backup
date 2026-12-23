@@ -28,8 +28,12 @@ mod file_manifest;
 mod file_manifest_reader;
 /// Module used to read the index of the manifest
 mod index_manifest_model;
+/// Module refusing the entries whose path is not safe to write to
+pub mod path_guard;
 
 pub use core::{Manifest, ManifestChunk};
+pub(crate) use diff::{compare_index_with_manifest, ManifestChange};
 pub use diff::{generate_compare_stream, generate_compare_stream_from_manifests};
 pub use file_manifest::FileManifestLight;
 pub use index_manifest_model::{IndexFileEntry, IndexManifest, PathManifest};
+pub use path_guard::{ManifestGuard, RefusedPath};

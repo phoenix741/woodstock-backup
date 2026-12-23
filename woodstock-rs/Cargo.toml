@@ -14,7 +14,7 @@ systemd-units = { enable = true }
 [features]
 default = ["mdns"]
 mdns = ["dep:mdns-sd"]
-acl = ["dep:posix-acl"]
+acl = ["dep:posix-acl", "dep:acl-sys"]
 xattr = ["dep:xattr"]
 
 [lib]
@@ -35,6 +35,9 @@ async-stream = { workspace = true }
 async-walkdir = "^2.2"
 base64 = { workspace = true }
 bytes = "^1.12"
+# Filesystem access that cannot leave a directory (archiving::confined_dir).
+cap-std = "^4.0"
+cap-fs-ext = "^4.0"
 chrono = { workspace = true }
 dns-lookup = "^4.0"
 eyre = { workspace = true }
@@ -76,13 +79,20 @@ libc = "0.2"
 sysinfo = { workspace = true }
 cron = "0.17.0"
 tar = { workspace = true }
+thiserror = "2.0.21"
 mdns-sd = { workspace = true, optional = true }
 
 [target.'cfg(target_env = "musl")'.dependencies]
 libm = "^0.2"
 
+[target.'cfg(unix)'.dependencies]
+# `mknodat`, which cap-std does not have (archiving::confined_dir).
+rustix = { version = "^1.1", features = ["fs"] }
+
 [target.'cfg(target_os = "linux")'.dependencies]
 posix-acl = { version = "^1.2", optional = true }
+# The ACLs of an open file, which posix-acl does not have. Same version as the one it uses.
+acl-sys = { version = "^1.2", optional = true }
 
 [target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies]
 xattr = { version = "^1.7", optional = true }

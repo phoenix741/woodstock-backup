@@ -2,6 +2,7 @@
 //! support (Windows, non-Linux Unix, or the `acl` feature disabled).
 
 use eyre::Result;
+use std::fs::File;
 use std::path::Path;
 
 use crate::FileManifestAcl;
@@ -20,5 +21,13 @@ pub fn read_acl(_file: &Path) -> Result<Vec<FileManifestAcl>> {
 /// # Errors
 /// Never returns an error.
 pub fn restore_acl(_file: &Path, _acls: &[FileManifestAcl]) -> Result<()> {
+    Ok(())
+}
+
+/// No-op — ACL restoration is not implemented for this build.
+///
+/// # Errors
+/// Never returns an error.
+pub fn restore_acl_to_file(_file: &File, _acls: &[FileManifestAcl]) -> Result<()> {
     Ok(())
 }

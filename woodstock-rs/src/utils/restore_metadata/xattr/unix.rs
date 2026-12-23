@@ -8,7 +8,7 @@
 
 use eyre::Result;
 use std::ffi::OsString;
-use std::fs::OpenOptions;
+use std::fs::{File, OpenOptions};
 use std::path::Path;
 
 use crate::FileManifestXAttr;
@@ -56,6 +56,15 @@ pub fn read_xattr(file: &Path) -> Result<Vec<FileManifestXAttr>> {
 pub fn restore_xattr(file: &Path, xattrs: &[FileManifestXAttr]) -> Result<()> {
     let file = OpenOptions::new().write(true).open(file)?;
 
+    restore_xattr_to_file(&file, xattrs)
+}
+
+/// Like [`restore_xattr`], on a file already open for writing: no path is resolved.
+///
+/// # Errors
+/// Returns an error if the process lacks permission to modify the extended
+/// attributes of the file, or the underlying `xattr` calls fail.
+pub fn restore_xattr_to_file(file: &File, xattrs: &[FileManifestXAttr]) -> Result<()> {
     for xattr in xattrs {
         let key = unsafe { OsString::from_encoded_bytes_unchecked(xattr.key.clone()) };
         file.set_xattr(key, &xattr.value)?;

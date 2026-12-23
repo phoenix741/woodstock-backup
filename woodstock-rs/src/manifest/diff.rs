@@ -11,13 +11,81 @@ use std::path::Path;
 use async_stream::stream;
 use futures::{pin_mut, Stream, StreamExt};
 
-use super::Manifest;
-use crate::{EntryState, EntryType, FileManifestJournalEntry};
+use super::{IndexManifest, Manifest};
+use crate::utils::restore_metadata::permission_bits;
+use crate::{EntryState, EntryType, FileManifest, FileManifestJournalEntry, FileManifestType};
 
-/// Streams the diff between `source` (the "before" state — e.g. a snapshot
+/// One difference between two manifests.
+#[derive(Debug, Clone)]
+pub(crate) struct ManifestChange {
+    pub entry_type: EntryType,
+    /// The entry after the change, or the removed one.
+    pub manifest: FileManifest,
+    /// The entry before a `Modify`.
+    pub previous: Option<Box<FileManifest>>,
+    /// A `Modify` of the permission bits alone: the content is the same.
+    pub permissions_only: bool,
+}
+
+impl ManifestChange {
+    /// The number of bytes that applying the change has to write.
+    pub(crate) fn transfer_size(&self) -> u64 {
+        match self.entry_type {
+            EntryType::Add | EntryType::Modify if !self.permissions_only => self.manifest.size(),
+            _ => 0,
+        }
+    }
+}
+
+impl From<ManifestChange> for FileManifestJournalEntry {
+    fn from(change: ManifestChange) -> Self {
+        Self {
+            manifest: Some(change.manifest),
+            entry_type: change.entry_type as i32,
+
+            state: EntryState::Metadata as i32,
+            state_messages: Vec::new(),
+
+            xfer_start: 0,
+            xfer_calculation: 0,
+            xfer_duration: 0,
+            xfer_check: 0,
+            chunk_sizes: vec![],
+            chunk_compressed_sizes: vec![],
+            snapshot_result: None,
+        }
+    }
+}
+
+/// The type of an entry, an unknown one being handled as a regular file everywhere.
+fn normalized_type(manifest: &FileManifest) -> FileManifestType {
+    match manifest.file_mode() {
+        FileManifestType::Unknown => FileManifestType::RegularFile,
+        file_type => file_type,
+    }
+}
+
+/// Whether `new` has another content than `old`: data, type or link target.
+fn content_differs(old: &FileManifest, new: &FileManifest) -> bool {
+    old.hash != new.hash
+        || normalized_type(old) != normalized_type(new)
+        || (new.file_mode() == FileManifestType::Symlink && old.symlink != new.symlink)
+}
+
+/// Whether `new` has permission bits, and others than `old`. A link has none of its own, and
+/// neither has an entry that comes from Windows.
+fn permissions_differ(old: &FileManifest, new: &FileManifest) -> bool {
+    let bits = |manifest: &FileManifest| permission_bits(manifest.mode(), manifest.source_os());
+    new.file_mode() != FileManifestType::Symlink && bits(new).is_some() && bits(old) != bits(new)
+}
+
+/// Streams the diff between `source` (the "before" state — e.g. an archive
 /// manifest already synced to a destination) and `target` (the "after" state
 /// — e.g. the backup manifest being synced to): `Add`/`Modify` entries carry
 /// `target`'s manifest data, `Remove` entries carry `source`'s.
+///
+/// An entry is a `Modify` when its content, its type, the target of the link
+/// or its permission bits differ.
 ///
 /// Takes owned [`Manifest`]s (cheap — just a handful of `PathBuf`s) rather
 /// than references, so the returned stream isn't lifetime-bound to the
@@ -28,70 +96,63 @@ pub fn generate_compare_stream_from_manifests(
     target: Manifest,
 ) -> impl Stream<Item = FileManifestJournalEntry> {
     stream!({
-        let mut index = source.load_index().await;
+        let index = source.load_index().await;
+        let changes = compare_index_with_manifest(index, target, |_| false);
+        pin_mut!(changes);
+
+        while let Some(change) = changes.next().await {
+            yield change.into();
+        }
+    })
+}
+
+/// The engine behind [`generate_compare_stream_from_manifests`], for a caller that already
+/// has the "before" state in memory.
+///
+/// An entry for which `is_outdated` returns `true` is a `Modify` with its content even if
+/// both manifests agree on it: the caller knows that `source` does not reflect the reality.
+///
+/// All the `Remove` come last.
+pub(crate) fn compare_index_with_manifest(
+    mut source: IndexManifest<FileManifest>,
+    target: Manifest,
+    is_outdated: impl Fn(&FileManifest) -> bool,
+) -> impl Stream<Item = ManifestChange> {
+    stream!({
         let stream_target = target.read_manifest_entries();
         pin_mut!(stream_target);
 
         while let Some(manifest) = stream_target.next().await {
-            let entry = index.mark(&manifest.path);
-            if let Some(entry) = entry {
-                if entry.manifest.hash.ne(&manifest.hash) {
-                    yield FileManifestJournalEntry {
-                        manifest: Some(manifest),
-                        entry_type: EntryType::Modify as i32,
-
-                        state: EntryState::Metadata as i32,
-                        state_messages: Vec::new(),
-
-                        xfer_start: 0,
-                        xfer_calculation: 0,
-                        xfer_duration: 0,
-                        xfer_check: 0,
-                        chunk_sizes: vec![],
-                        chunk_compressed_sizes: vec![],
-                        snapshot_result: None,
-                    };
+            let (previous, permissions_only) = match source.mark(&manifest.path) {
+                None => (None, false),
+                Some(entry) => {
+                    let permissions_only =
+                        !content_differs(&entry.manifest, &manifest) && !is_outdated(&manifest);
+                    if permissions_only && !permissions_differ(&entry.manifest, &manifest) {
+                        continue;
+                    }
+                    (Some(Box::new(entry.manifest.clone())), permissions_only)
                 }
-            } else {
-                yield FileManifestJournalEntry {
-                    manifest: Some(manifest),
-                    entry_type: EntryType::Add as i32,
-
-                    state: EntryState::Metadata as i32,
-                    state_messages: Vec::new(),
-
-                    xfer_start: 0,
-                    xfer_calculation: 0,
-                    xfer_duration: 0,
-                    xfer_check: 0,
-                    chunk_sizes: vec![],
-                    chunk_compressed_sizes: vec![],
-                    snapshot_result: None,
-                };
-            }
+            };
+            yield ManifestChange {
+                entry_type: if previous.is_some() {
+                    EntryType::Modify
+                } else {
+                    EntryType::Add
+                },
+                manifest,
+                previous,
+                permissions_only,
+            };
         }
 
-        let remove_stream = index.walk();
-        pin_mut!(remove_stream);
-
-        for entry in remove_stream.by_ref() {
-            if !entry.mark_viewed {
-                yield FileManifestJournalEntry {
-                    manifest: Some(entry.manifest.clone()),
-                    entry_type: EntryType::Remove as i32,
-
-                    state: EntryState::Metadata as i32,
-                    state_messages: Vec::new(),
-
-                    xfer_start: 0,
-                    xfer_calculation: 0,
-                    xfer_duration: 0,
-                    xfer_check: 0,
-                    chunk_sizes: vec![],
-                    chunk_compressed_sizes: vec![],
-                    snapshot_result: None,
-                };
-            }
+        for entry in source.walk().filter(|entry| !entry.mark_viewed) {
+            yield ManifestChange {
+                entry_type: EntryType::Remove,
+                manifest: entry.manifest.clone(),
+                previous: None,
+                permissions_only: false,
+            };
         }
     })
 }
@@ -127,7 +188,7 @@ mod tests {
     use super::*;
     use crate::proto::save_file;
     use crate::utils::compression::CompressionFormat;
-    use crate::{FileManifest, FileManifestStat, FileManifestType};
+    use crate::{FileManifest, FileManifestStat, FileManifestType, SourceOs};
     use futures::stream;
 
     fn entry(path: &str, hash: &[u8]) -> FileManifest {
@@ -225,5 +286,102 @@ mod tests {
         pin_mut!(diff_stream);
 
         assert!(diff_stream.next().await.is_none());
+    }
+
+    fn typed(
+        path: &str,
+        file_type: FileManifestType,
+        mode: u32,
+        source_os: SourceOs,
+    ) -> FileManifest {
+        FileManifest {
+            path: path.as_bytes().to_vec(),
+            stats: Some(FileManifestStat {
+                file_type: file_type as i32,
+                mode,
+                source_os: source_os as i32,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    fn link(path: &str, target: &str, mode: u32) -> FileManifest {
+        FileManifest {
+            symlink: target.as_bytes().to_vec(),
+            ..typed(path, FileManifestType::Symlink, mode, SourceOs::Unix)
+        }
+    }
+
+    /// Every entry of `target` is compared with the one at the same rank in `source`.
+    async fn modified(pairs: Vec<(FileManifest, FileManifest)>) -> Vec<String> {
+        let tmp = tempfile::tempdir().unwrap();
+        let (source, target) = pairs.into_iter().unzip();
+        let source = write_manifest(tmp.path(), "source", source).await;
+        let target = write_manifest(tmp.path(), "target", target).await;
+
+        generate_compare_stream_from_manifests(source, target)
+            .map(|entry| {
+                assert_eq!(entry.entry_type(), EntryType::Modify);
+                entry.path().display().to_string()
+            })
+            .collect()
+            .await
+    }
+
+    #[tokio::test]
+    async fn a_change_of_type_target_or_permissions_is_a_modify() {
+        use FileManifestType::{Directory, RegularFile, Symlink};
+        let unix = |path, file_type, mode| typed(path, file_type, mode, SourceOs::Unix);
+
+        let found = modified(vec![
+            (
+                unix("type", Directory, 0o755),
+                unix("type", RegularFile, 0o755),
+            ),
+            (
+                unix("to-link", Directory, 0o755),
+                unix("to-link", Symlink, 0o777),
+            ),
+            (link("target", "old", 0o777), link("target", "new", 0o777)),
+            (
+                unix("mode", RegularFile, 0o644),
+                unix("mode", RegularFile, 0o600),
+            ),
+            (
+                unix("dir-mode", Directory, 0o755),
+                unix("dir-mode", Directory, 0o700),
+            ),
+        ])
+        .await;
+
+        assert_eq!(found, ["type", "to-link", "target", "mode", "dir-mode"]);
+    }
+
+    /// The mode of a link is not used, `mode` is not made of permission bits on Windows, and
+    /// the older manifests carry the same information in another form.
+    #[tokio::test]
+    async fn what_cannot_be_applied_is_not_a_modify() {
+        use FileManifestType::{RegularFile, Unknown};
+        let file = |path, mode, source_os| typed(path, RegularFile, mode, source_os);
+
+        let found = modified(vec![
+            (link("link-mode", "x", 0o777), link("link-mode", "x", 0o755)),
+            (
+                file("attributes", 32, SourceOs::Windows),
+                file("attributes", 128, SourceOs::Windows),
+            ),
+            (
+                file("type-bits", 0o100_644, SourceOs::Unix),
+                file("type-bits", 0o644, SourceOs::Unspecified),
+            ),
+            (
+                typed("unknown", Unknown, 0o644, SourceOs::Unix),
+                file("unknown", 0o644, SourceOs::Unix),
+            ),
+        ])
+        .await;
+
+        assert_eq!(found, [""; 0]);
     }
 }

@@ -28,6 +28,7 @@ use tracing::{debug, error, warn, Instrument};
 
 use super::archive_reader_worker_count;
 use crate::config::{ArchiveFormat, Backup, Backups, BUFFER_SIZE, DEFAULT_CHANNEL_BUFFER_SIZE};
+use crate::manifest::ManifestGuard;
 use crate::proto::ProtobufReader;
 use crate::utils::chunk_hasher::{create_chunk_hasher, ChunkHasher};
 use crate::{ChunkAlgorithm, FileManifest, FileManifestType, SourceOs};
@@ -314,6 +315,9 @@ async fn stream_body(
 /// order either — so round-robin dispatch, with workers reporting back to the
 /// writer in whatever order they complete, is safe.
 ///
+/// An entry refused by `guard` is logged and left out: extracting it would write
+/// out of the directory the archive is extracted in.
+///
 /// Returns `()`, not `Result`: any fatal error (a missing manifest, a broken
 /// manifest entry stream) is relayed as the *last* message on `header_tx`
 /// instead, so there's a single source of truth for "why did the run fail" —
@@ -323,6 +327,7 @@ async fn stream_body(
 /// wind down once they finish whatever entry they're currently on.
 async fn dispatch_entries(
     shares: Vec<(PathBuf, crate::manifest::Manifest)>,
+    guard: ManifestGuard,
     dispatch_txs: Vec<mpsc::Sender<(PathBuf, FileManifest)>>,
     header_tx: mpsc::Sender<Result<EntryMsg>>,
 ) {
@@ -346,7 +351,16 @@ async fn dispatch_entries(
                     return;
                 }
             };
-            let archive_path = share_prefix.join(entry.path());
+            let archive_path = match guard.check(&share_prefix, &entry) {
+                Ok(archive_path) => archive_path,
+                Err(err) => {
+                    error!(
+                        "Skipping {:?} (in {share_prefix:?}) in archive: {err}",
+                        entry.path()
+                    );
+                    continue;
+                }
+            };
             let target = &dispatch_txs[next_worker % dispatch_txs.len()];
             next_worker += 1;
             if target.send((archive_path, entry)).await.is_err() {
@@ -569,6 +583,21 @@ async fn write_tar_stream(
         })
         .collect();
 
+    // All the shares are extracted in the same directory: a link of any of them
+    // matters to the others, so they are all read before the first entry is
+    // written.
+    let mut guard = ManifestGuard::new(shares.iter().map(|(prefix, _)| prefix.as_path()));
+    for (share_prefix, manifest) in &shares {
+        let entries = manifest.read_manifest_entries();
+        futures::pin_mut!(entries);
+        while let Some(entry) = entries.next().await {
+            if cancel_token.is_cancelled() {
+                return Err(eyre!("Archive cancelled by user"));
+            }
+            guard.register(share_prefix, &entry);
+        }
+    }
+
     let file = File::create(archive_path).await?;
     let write_checksum = format.tar_options().is_some_and(|o| o.checksum);
     let hasher = write_checksum
@@ -618,7 +647,12 @@ async fn write_tar_stream(
         }));
     }
 
-    let dispatch_handle = tokio::spawn(dispatch_entries(shares, dispatch_txs, header_tx.clone()));
+    let dispatch_handle = tokio::spawn(dispatch_entries(
+        shares,
+        guard,
+        dispatch_txs,
+        header_tx.clone(),
+    ));
     // The dispatcher and every worker above hold their own clone now; drop
     // this one so `header_rx` closes once all of them are done, rather than
     // staying open on this extra reference.
@@ -732,7 +766,7 @@ fn append_entry<W: std::io::Write>(
     // `stats.mode` carries the raw scanned `st_mode`, including file-type
     // bits (`S_IFREG`/`S_IFDIR`/...) alongside the permission bits — masked
     // here to just the permission bits, matching
-    // `fs_materialize::set_mode`'s equivalent mask for the `dir` archive
+    // `restore_metadata::permission_bits`'s equivalent mask for the `dir` archive
     // format, so both archive formats agree on what `mode` means. But a tar
     // header's mode is always interpreted as POSIX bits by every extractor
     // (the format has no "no permission info" escape hatch), so a
@@ -1910,7 +1944,7 @@ mod tests {
     /// `stats.mode` carries the raw scanned `st_mode`, including file-type
     /// bits (here `S_IFREG = 0o100000`) alongside the permission bits — the
     /// tar header must only ever see the permission bits, matching what
-    /// `fs_materialize::set_mode` masks to for the `dir` archive format
+    /// `restore_metadata::permission_bits` masks to for the `dir` archive format
     /// (see PR #107 review: the two formats used to disagree on this).
     #[tokio::test]
     async fn tar_header_mode_is_masked_to_permission_bits() {

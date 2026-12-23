@@ -272,12 +272,8 @@ impl Manifest {
         save_file(&self.file_list_path, source, false, compression_format).await
     }
 
-    /// Loads the index manifest by applying all manifest and journal entries.
-    ///
-    /// # Returns
-    ///
-    /// The loaded [`IndexManifest`] for this manifest.
-    pub async fn load_index(&self) -> IndexManifest<FileManifest> {
+    /// Loads the entries of the manifest file into an index, leaving the journal aside.
+    pub async fn load_index_without_journal(&self) -> IndexManifest<FileManifest> {
         let mut index = IndexManifest::new();
 
         let messages = self.read_manifest_entries();
@@ -286,6 +282,17 @@ impl Manifest {
         while let Some(message) = messages.next().await {
             index.add(message);
         }
+
+        index
+    }
+
+    /// Loads the index manifest by applying all manifest and journal entries.
+    ///
+    /// # Returns
+    ///
+    /// The loaded [`IndexManifest`] for this manifest.
+    pub async fn load_index(&self) -> IndexManifest<FileManifest> {
+        let mut index = self.load_index_without_journal().await;
 
         let messages = self.read_journal_entries();
         pin_mut!(messages);

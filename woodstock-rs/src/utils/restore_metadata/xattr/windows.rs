@@ -4,6 +4,7 @@
 //! for similar functionality, not implemented here.
 
 use eyre::Result;
+use std::fs::File;
 use std::path::Path;
 
 use crate::FileManifestXAttr;
@@ -23,5 +24,14 @@ pub fn read_xattr(_file: &Path) -> Result<Vec<FileManifestXAttr>> {
 /// # Errors
 /// Never returns an error.
 pub fn restore_xattr(_file: &Path, _xattrs: &[FileManifestXAttr]) -> Result<()> {
+    Ok(())
+}
+
+/// No-op — extended attribute restoration is not implemented for this
+/// build.
+///
+/// # Errors
+/// Never returns an error.
+pub fn restore_xattr_to_file(_file: &File, _xattrs: &[FileManifestXAttr]) -> Result<()> {
     Ok(())
 }

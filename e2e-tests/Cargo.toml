@@ -6,8 +6,10 @@ edition = "2021"
 [dev-dependencies]
 woodstock-rs = { path = "../woodstock-rs" }
 
+chrono = { workspace = true }
 eyre = { workspace = true }
 futures = { workspace = true }
+tempfile = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "fs"] }
 tokio-stream = { workspace = true }
 tokio-util = { workspace = true }
