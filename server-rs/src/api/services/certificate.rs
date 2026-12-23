@@ -109,7 +109,9 @@ impl CertificateService {
             .wrap_err_with(|| format!("Cannot read CA key {}", key_path.display()))?;
 
         let parse = || -> Result<KeyPair> {
-            let key = PrivateKeyDer::from_pem_slice(&key_pem)?;
+            // The parser error is dropped: it can quote the key itself.
+            let key = PrivateKeyDer::from_pem_slice(&key_pem)
+                .map_err(|_| eyre!("Not a PEM private key"))?;
             let PrivateKeyDer::Pkcs1(pkcs1) = key else {
                 return Ok(KeyPair::try_from(&key)?);
             };

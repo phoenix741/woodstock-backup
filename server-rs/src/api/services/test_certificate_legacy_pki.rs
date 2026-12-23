@@ -19,21 +19,26 @@ mod tests {
         };
     }
 
+    const HOST_CA_KEY: (&str, &str) = fixture!("legacyhost_ca.key");
+    const SERVER_CERT: (&str, &str) = fixture!("legacyhost_server.pem");
+    const HTTPS_CERT: (&str, &str) = fixture!("legacyhost_https.pem");
+
     const CA_FILES: [(&str, &str); 4] = [
         fixture!("rootCA.pem"),
         fixture!("rootCA.key"),
         fixture!("legacyhost_ca.pem"),
-        fixture!("legacyhost_ca.key"),
+        HOST_CA_KEY,
     ];
 
     /// Certificates of an existing host lacking the expected extended key usage.
     const HOST_FILES: [(&str, &str); 4] = [
-        fixture!("legacyhost_server.pem"),
+        SERVER_CERT,
         fixture!("legacyhost_server.key"),
-        fixture!("legacyhost_https.pem"),
+        HTTPS_CERT,
         fixture!("legacyhost_https.key"),
     ];
 
+    /// A certificate directory holding the legacy fixtures.
     fn legacy_pki() -> (CertificateService, TempDir) {
         let dir = TempDir::new().unwrap();
         for (name, content) in CA_FILES.iter().chain(&HOST_FILES) {
@@ -49,6 +54,7 @@ mod tests {
         (CertificateService::new(config), dir)
     }
 
+    /// Decodes the certificate stored in a PEM file.
     fn read_der(path: &Path) -> CertificateDer<'static> {
         CertificateDer::from_pem_slice(&std::fs::read(path).unwrap()).unwrap()
     }
@@ -71,6 +77,7 @@ mod tests {
             .unwrap_or_else(|e| panic!("{certificate} is not signed by {ca}: {e}"));
     }
 
+    /// Checks that no CA file was rewritten.
     fn assert_ca_files_untouched(dir: &Path) {
         for (name, content) in CA_FILES {
             assert_eq!(
@@ -102,7 +109,7 @@ mod tests {
             .await
             .unwrap();
 
-        for (name, previous) in [HOST_FILES[0], HOST_FILES[2]] {
+        for (name, previous) in [SERVER_CERT, HTTPS_CERT] {
             let current = std::fs::read_to_string(dir.path().join(name)).unwrap();
             assert_ne!(current, previous, "{name} was not reissued");
         }
@@ -137,6 +144,11 @@ mod tests {
             "-----BEGIN RSA PRIVATE KEY-----\nc2VjcmV0\n-----END RSA PRIVATE KEY-----\n";
         let message = assert_rejected("rootCA.key", corrupted).await;
         assert!(!message.contains("c2VjcmV0"), "{message}");
+
+        let one_line = "-----BEGIN RSA PRIVATE KEY----- c2VjcmV0\n";
+        let message = assert_rejected("rootCA.key", one_line).await;
+        // The parser error holds the offending line as a list of bytes.
+        assert!(!message.contains("99, 50, 86"), "{message}");
     }
 
     #[tokio::test]
@@ -146,8 +158,6 @@ mod tests {
 
     #[tokio::test]
     async fn a_ca_key_not_matching_its_certificate_issues_nothing() {
-        let other_key = CA_FILES[3].1;
-
-        assert_rejected("rootCA.key", other_key).await;
+        assert_rejected("rootCA.key", HOST_CA_KEY.1).await;
     }
 }
