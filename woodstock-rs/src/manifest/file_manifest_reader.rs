@@ -29,7 +29,7 @@
 //! - [`FileManifest`], [`ChunkAlgorithm`], [`PoolChunkWrapper`]
 
 use std::{
-    io::ErrorKind,
+    io::{Error, ErrorKind},
     path::{Path, PathBuf},
 };
 
@@ -50,6 +50,25 @@ use crate::{
     utils::{chunk_hasher::create_chunk_hasher, compression::WoodstockCompressionReader},
     ChunkAlgorithm, FileManifest,
 };
+
+/// The content of a file cannot be read from the pool: it is lost, whatever the
+/// [`ErrorKind`]. The [`std::io::Error`] of the readers of this module carries it.
+#[derive(Debug, thiserror::Error)]
+pub enum PoolReadError {
+    /// The backup records a chunk that it could not get with an empty hash.
+    #[error("chunk {number} was already missing when the backup was made")]
+    NotBackedUp { number: usize },
+    #[error("cannot read chunk {hash} from the pool: {cause}")]
+    Chunk { hash: String, cause: Error },
+}
+
+impl PoolReadError {
+    fn chunk(hash: &[u8], cause: Error) -> Error {
+        let kind = cause.kind();
+        let hash = hex::encode(hash);
+        Error::new(kind, Self::Chunk { hash, cause })
+    }
+}
 
 /// Represents the state for reading a file manifest from the pool.
 ///
@@ -110,7 +129,7 @@ impl FileManifestReaderState {
     async fn open_chunk(
         &self,
         active_chunk: &Vec<u8>,
-    ) -> Result<WoodstockCompressionReader<BufReader<File>>> {
+    ) -> std::io::Result<WoodstockCompressionReader<BufReader<File>>> {
         let chunk = PoolChunkWrapper::new(&self.pool_path, Some(active_chunk));
 
         let chunk_path = chunk.chunk_path();
@@ -127,7 +146,9 @@ impl FileManifestReaderState {
     ///
     /// # Errors
     /// Returns an error if the chunk cannot be loaded or decompressed.
-    async fn load_chunk(&mut self) -> Result<&mut WoodstockCompressionReader<BufReader<File>>> {
+    async fn load_chunk(
+        &mut self,
+    ) -> std::io::Result<&mut WoodstockCompressionReader<BufReader<File>>> {
         if self.current_chunk.is_none() || self.current_chunk_number != self.get_chunk_number() {
             let Some(active_chunk) = self.active_chunk() else {
                 panic!("Chunk doesn't exist");
@@ -161,12 +182,13 @@ impl FileManifestReaderState {
             return Ok(0);
         }
 
-        let reader = self
-            .load_chunk()
-            .await
-            .map_err(|err| std::io::Error::new(ErrorKind::InvalidData, format!("{err}")))?;
+        let hash = active_chunk.clone();
+        let size = match self.load_chunk().await {
+            Ok(reader) => reader.read(buf).await,
+            Err(err) => Err(err),
+        }
+        .map_err(|err| PoolReadError::chunk(&hash, err))?;
 
-        let size = reader.read(buf).await?;
         self.position += size;
 
         Ok(size)
@@ -202,6 +224,37 @@ impl FileManifest {
         });
 
         StreamReader::new(stream)
+    }
+
+    /// Checks that the backup got every chunk of the file. A reader of the pool stops at a
+    /// missing one without an error.
+    ///
+    /// # Errors
+    /// Returns a [`PoolReadError`] if a chunk was not backed up.
+    pub fn check_chunks_backed_up(&self) -> std::io::Result<()> {
+        match self.chunks.iter().position(Vec::is_empty) {
+            Some(number) => Err(Error::new(
+                ErrorKind::NotFound,
+                PoolReadError::NotBackedUp { number },
+            )),
+            None => Ok(()),
+        }
+    }
+
+    /// Checks that every chunk of the file is in the pool, for a writer that cannot give up
+    /// on a file once it has started to write it.
+    ///
+    /// # Errors
+    /// Returns a [`PoolReadError`] if a chunk is missing.
+    pub async fn check_chunks_stored(&self, pool_path: &Path) -> std::io::Result<()> {
+        self.check_chunks_backed_up()?;
+        for hash in &self.chunks {
+            let chunk = PoolChunkWrapper::new(pool_path, Some(hash));
+            tokio::fs::metadata(chunk.chunk_path())
+                .await
+                .map_err(|err| PoolReadError::chunk(hash, err))?;
+        }
+        Ok(())
     }
 
     /// Calculates the hash of the file's contents using the specified chunk algorithm.

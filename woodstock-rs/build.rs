@@ -19,6 +19,9 @@ fn main() -> Result<()> {
         .message_attribute(".", "#[serde_with::serde_as]\n#[derive(serde::Serialize)]")
         // Add serde serialization support to all enums
         .enum_attribute(".", "#[derive(serde::Serialize)]")
+        // Also part of the progress of an archive run, which is read back from Redis
+        .message_attribute("ArchiveHostFailure", "#[derive(serde::Deserialize)]")
+        .message_attribute("ArchiveSkippedEntries", "#[derive(serde::Deserialize)]")
         // Configure special serialization for binary fields
         // SHA256 hashes are serialized as hexadecimal strings
         .field_attribute(

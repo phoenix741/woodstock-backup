@@ -55,7 +55,9 @@ Compression uses `async-compression`'s native async encoders (`GzipEncoder`/`XzE
 
 A share identifier is normalized before being used as an archive path component (`woodstock::utils::path::safe_share_prefix`) — Windows shares are stored verbatim (e.g. `C:\`, see `hosts/<name>.yml`), and joining that raw string onto another path is unsafe on the Linux server: `\` isn't a path separator there, so the whole share used to collapse into one opaque component containing a literal backslash and colon, which `tar`'s stricter path validation rejects outright. It now normalizes to `C/...`. Symlink entries with an empty target (a known Windows-scanner artifact — unresolved reparse points such as WindowsApps "app execution alias" stubs, e.g. `python3.exe`, are reported as symlinks with no target) are skipped quietly rather than warned about, since there is nothing meaningful to link to.
 
-**A regular file whose pool content can't be read at all** (a missing/unreadable chunk — this does happen: a manifest can record a hash/size for content that was never actually written to the pool during the original backup) **is skipped, logged at `error!`, and the run continues** — the archive still ends up missing that one file, but every other entry is still produced. This is safe specifically because `append_entry` peeks the body's first read (`std::io::BufRead::fill_buf`) *before* writing anything to the tar stream: if that first read fails, nothing has been committed yet, so skipping is clean. A failure that instead happens *after* the header is already flushed — mid-copy corruption, or a body that hits EOF early and copies successfully but short of the header's declared size (`tar::Builder`'s `io::copy` stops at EOF, not at the declared size) — still aborts the whole run: at that point the header already lies about this entry, and continuing would misalign every entry written after it for anything trusting the declared size. Both cases are logged distinctly (a benign path rejection or missing stats is a quiet `warn!`; unreadable content is a loud `error!`; stream corruption aborts the run and `write_host_tar_archive` deletes the partial archive).
+**A regular file whose content is missing from the pool** (this does happen: a manifest can record a hash for content that was never written to the pool) **is left out, and the archive contains all the other entries. The host is then `Failed`** (see [Failures](#failures)); the archive is kept. A backup records a chunk that it could not get with an empty hash: such a file is refused before anything is written for it. The errors of the pool reader carry a `PoolReadError` (`woodstock-rs/src/manifest/file_manifest_reader.rs`). In a tar archive, a file of several chunks also has all of them looked up first (`check_chunks_stored`), since a tar entry cannot be taken back once started. `append_entry` then peeks the first read of the body (`std::io::BufRead::fill_buf`) before writing the header, so an unreadable first chunk is also skipped cleanly.
+
+An error that only appears *after* the header is written (a later chunk that exists but is corrupted, or a body shorter than the size declared in the header) still aborts the archive of the host, and the partial file is deleted: the header already lies about this entry, and every entry written after it would be misaligned.
 
 ### `dir` — `woodstock-rs/src/archiving/dir_sync.rs`
 
@@ -108,13 +110,31 @@ The paths and link targets of a manifest are chosen by the agent, which may be c
 
 `dir` also refuses an entry that would take the place of an archive manifest, and a file that has entries below it.
 
-A refused entry is logged at `error!` and the others are processed. In `dir` mode it is counted as skipped, so **the host is reported as failed on each run** as long as its backup contains such an entry.
+A refused entry is logged at `error!` and the others are processed. For every format it is counted as skipped, under *Other* with its reason, so **the host is reported as failed on each run** as long as its backup contains such an entry.
 
 **State of the disk** — `ConfinedDir` (`woodstock-rs/src/archiving/confined_dir.rs`), used by `dir`. A link can already be in the archive, or appear during the run, so a check of the path beforehand is not enough. Every operation is relative to an open directory, reached from `<destination>/<hostname>` one component at a time without following any link (`cap-std`, and `rustix` for device nodes). Files are written under a temporary name, with their metadata applied through the open file, then renamed. The destination itself is trusted and may be a link; `<destination>/<hostname>` must be a real directory.
 
 The target of a link is never followed nor changed: absolute or with `..`, it is archived as is.
 
 **Restores** write through the agent, on a host whose own links are legitimate (`/home` on another disk): the ones that the backup does not contain are followed. A malicious link left there by an earlier restore of another backup is one of them.
+
+### Failures
+
+A host is `Failed` as soon as one entry that should be in its archive is not, whatever the format: `archive_host` (`woodstock-rs/src/archiving/host.rs`) gives the same result to `job_worker` and to `ws_console archive run`. What cannot be archived by nature does not count, and leaves the host in `Success`: a socket, a link without a target, a device that cannot be created.
+
+The reason is an `ArchiveHostFailure` (`woodstock.proto`), in one of two forms:
+
+* a global error (lock not obtained, unreadable manifest, …): its message, with its causes;
+* skipped entries: `133 of 45210 entries skipped`, then their number for each type of error. The total counts the entries of the backup, plus the removals attempted in `dir` mode.
+
+`ArchiveErrorType` (`woodstock-rs/src/archiving/failure.rs`) is only meant for display: nothing is decided from it. **The origin comes first**: whatever fails while reading the pool is wrapped in a `PoolReadError` and classified *Unreadable content in the pool*, so that a missing chunk is not mistaken for a missing path of the destination. The other errors are classified by their `io::ErrorKind`. The ones without a known type are *Other*. The paths and the causes are only in the log of the job.
+
+The same `ArchiveHostFailure` is stored:
+
+* in the state of the task (`ArchiveHostState::failure`), which disappears with the task;
+* in the end event of the run (`EventArchiveInformation.host_failures`). `error_messages` stays empty, so that the cause is not shown twice.
+
+The events and states of the versions that did not record it are still readable, without the reason.
 
 ### Chunk lifetime
 
@@ -124,7 +144,7 @@ Both formats copy bytes **out of** the pool onto external media; they never leav
 
 1. **`scheduler` binary** — checked on every iteration of the unified dynamic-wakeup scanner loop (`check_and_enqueue_due_archives`, `server-rs/src/jobs/archive_schedule.rs`), not on a fixed tick: it loads `archiving.yml`, and for each `enabled` profile checks due-ness (`woodstock::utils::cron_due::next_due_at`, comparing the profile's cron schedule against `<jobs_path>/archiving/<profile>.yml`'s recorded `last_run`) — the same function also feeds the scanner's sleep calculation, so it wakes up exactly when a profile becomes due rather than polling. A due profile's host selection is resolved once and fanned into a **single** `ArchiveJobData::Run{profile_name, hostnames}` job covering every selected host (`Producers::enqueue_archive_profile`) — deliberately not one job per host, so a profile drives its destination disk (often removable media) with one write stream at a time instead of seeking across it from N concurrent jobs. A profile whose run was just enqueued or is in progress is skipped (see [Concurrency](#concurrency)).
 2. **Queue** — a dedicated Apalis/Redis queue (`QueueName::Archive`), separate from backup/restore/maintenance.
-3. **`job_worker` binary** — the `archive-worker` consumes the queue and, inside `handle_archive_run`, archives `hostnames` **sequentially**: for each host it resolves the latest `Completed` backup (explicitly filtering on `BackupStatus::Completed`, not `get_last_backup`/`is_finished()` — those don't exclude `Aborted`/`Failed`), takes the **exclusive** lock on (destination, host), then a **shared** host lock (`HostLockOperation::Archive` — blocks on a concurrent Backup/Restore/Remove, but multiple archive reads of the same host may run concurrently) for just that host, and dispatches to `tar_writer` or `dir_sync`. A single host failing (no completed backup, lock timeout, write error) is recorded and logged but does not fail the job — the queue's `RetryPolicy` retries a failed job in full, which would re-archive every host that already succeeded, so failures are surfaced through progress (`failedHosts`, below) instead of an `Err` that would trigger a redundant, disk-thrashing retry.
+3. **`job_worker` binary** — the `archive-worker` consumes the queue and, inside `handle_archive_run`, archives `hostnames` **sequentially**: for each host it resolves the latest `Completed` backup (explicitly filtering on `BackupStatus::Completed`, not `get_last_backup`/`is_finished()` — those don't exclude `Aborted`/`Failed`), takes the **exclusive** lock on (destination, host), then a **shared** host lock (`HostLockOperation::Archive` — blocks on a concurrent Backup/Restore/Remove, but multiple archive reads of the same host may run concurrently) for just that host, and calls `archive_host`, which dispatches to `tar_writer` or `dir_sync`. A single host failing (no completed backup, lock timeout, write error, skipped entries) is recorded and logged but does not fail the job — the queue's `RetryPolicy` retries a failed job in full, which would re-archive every host that already succeeded, so failures are surfaced through progress (`failedHosts`, below) instead of an `Err` that would trigger a redundant, disk-thrashing retry.
 
 ### Concurrency
 
@@ -153,6 +173,23 @@ Progress is real and byte-based, not the coarse per-job-status guess used before
 
 `progressMax` is derived once, before the first host starts: `Backup::file_size` (already-recorded metadata, no extra pass) for tar-family, or the sum of `Add`/`Modify` diff-journal entry sizes (`dir_sync::dir_diff_total_size`) for `dir` mode — `file_size` there would count the *whole* backup rather than the delta a `dir` run actually writes, which would leave a near-no-op sync sitting at 0% before jumping to 100%. `progressCurrent` is a plain `Arc<AtomicU64>` incremented per-file from inside the writer (which runs on the blocking pool for tar-family, so a channel send would need `blocking_send` for no benefit at file-level granularity); a ~1s ticker on the async side reads it and publishes a snapshot while each host's write is in flight, and the worker publishes an exact snapshot itself at every host boundary.
 
+### Log
+
+`JobLogLayer` (`server-rs/src/jobs/layers/job_log.rs`) writes two files per job in `jobs_path`: everything (`archive-<job id>.log`), and the warnings and errors only (`archive-<job id>-error.log`). They are not purged. The job id is recorded in both events of the run (`EventArchiveInformation.job_id`), so the log can be found once the task is gone, or if the worker crashed.
+
+| Route | File |
+|---|---|
+| `GET /api/archive-jobs/{job_id}/log/archive.error.log` | Warnings and errors |
+| `GET /api/archive-jobs/{job_id}/log/archive.log` | Everything |
+
+* Administrators only. The id must be a ULID in its canonical form (400 otherwise), and the `archive-` prefix is added by the server, so the logs of the other kinds of jobs cannot be reached.
+* By default only the last megabyte is returned, from the beginning of a line, after a first line that says so.
+* `?download=true` streams the whole file.
+* 404, with a sentence in plain text, if the file does not exist or was deleted.
+* The files are read by the same code as the logs of the backups (`server-rs/src/api/handlers/log_file.rs`), and displayed by the same component of the interface.
+
+The content comes partly from the agents (paths): it is served as `text/plain` with `nosniff`, and displayed as text.
+
 ## Manual trigger (CLI, UI, USB hotplug)
 
 `ws_console archive run <profile> [--host <h>]` runs a profile immediately, regardless of whether it's `enabled` or due. It is the single code path used by:
@@ -172,16 +209,17 @@ There is no device-detection code in Woodstock itself — hotplug and scheduled 
 ## `ws_console archive` subcommands
 
 * `list` — configured profiles plus last-run timestamp (from `<jobs_path>/archiving/<profile>.yml`).
-* `run <profile> [--host <h>]` — manual trigger (see above). Waits up to 30s per host if another run is writing it to the same destination, then reports that host as failed.
+* `run <profile> [--host <h>]` — manual trigger (see above). Waits up to 30s per host if another run is writing it to the same destination, then reports that host as failed. Prints the reason of each failure (see [Failures](#failures)), and exits with an error if a host failed.
 * `diff <profile> <hostname>` — dry-runs a `dir`-mode profile's next sync: prints Add/Modify/Remove without touching the destination.
 * `verify <profile> <hostname>` — recomputes a tar-family archive's SHA-256 and compares it against its `.sha256` file.
 
 ## UI
 
-There are three places archiving shows up in the frontend, mirroring the read-only-config decision above:
+There are four places archiving shows up in the frontend, mirroring the read-only-config decision above:
 
 * **Archive list** (`front/src/views/ArchiveView.vue`, nav bar between Devices and Tasks) — a data table of profiles (name, format, destination, host-selection summary, schedule, enabled state), styled like the Devices list. Clicking a row navigates to that profile's detail page.
 * **Archive detail** (`front/src/views/ArchiveProfileView.vue` + `front/src/components/archiving/ArchiveProfileCard.vue`, route `/archive/:profileName`) — a read-only header card (styled like a host's detail header, plain text/chips, not form inputs) showing the full profile configuration, with `hostSelection` broken out into separate fields per mode (`All hosts` / a `Filter (glob pattern)` field / an `Include hosts` chip list / an `Exclude hosts` chip list) rather than one opaque blob. A single "Run now" button opens a dialog asking for an optional host-override *at the point of triggering*, following the same Waiting/InProgress/Success/Error dialog pattern as "Launch backup" (`runArchive` mutation) — enabled state is ignored, so a disabled profile's button still works.
-* **Tasks page** — Archive jobs appear like any other job kind (`JobKind::Archive`), including live status via the same `jobUpdated` GraphQL subscription used by backup/restore/fsck/cleanup. Since a run is a single job spanning every selected host (see Execution pipeline, above), the task card shows real byte-based progress plus which host is currently being archived, an N/M hosts-done count, and a warning chip listing any hosts that failed.
+* **Tasks page** — Archive jobs appear like any other job kind (`JobKind::Archive`), including live status via the same `jobUpdated` GraphQL subscription used by backup/restore/fsck/cleanup. Since a run is a single job spanning every selected host (see Execution pipeline, above), the task card shows real byte-based progress plus which host is currently being archived, an N/M hosts-done count, and a warning chip listing any hosts that failed. The details give the reason of each failure and access to the log.
+* **Events page** — the event of a run gives the same reasons and the same access to the log (`front/src/components/archiving/ArchiveHostFailure.vue` and `ArchiveLog.vue`, shared with the task card), including when the task is gone. The events of older versions have neither.
 
 Profile configuration itself is not editable from the UI in any of these — creating/editing profiles is YAML-only (see above).

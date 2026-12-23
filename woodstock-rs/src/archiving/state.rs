@@ -4,6 +4,7 @@ use chrono::{DateTime, Local};
 use serde::{Deserialize, Serialize};
 
 use crate::server::progression::{percent_of, speed_from};
+use crate::ArchiveHostFailure;
 
 /// Where one host stands in a sequential archive run — mirrors
 /// [`crate::server::backup::save_state::ShareState`]'s role for a backup's
@@ -45,6 +46,10 @@ pub struct ArchiveHostState {
     /// `progress_current` (bytes synced, no separate archive file).
     #[serde(default)]
     pub archive_size: Option<u64>,
+    /// Why the host is `Failed`, `None` in any other state and in the states
+    /// stored by the versions that did not record it.
+    #[serde(default)]
+    pub failure: Option<ArchiveHostFailure>,
 }
 
 impl ArchiveHostState {
@@ -146,6 +151,7 @@ impl Default for ArchiveState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{ArchiveErrorType, ArchiveSkippedEntries};
 
     #[test]
     fn percent_is_zero_when_max_unknown() {
@@ -183,6 +189,37 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(host.percent(), 25.0);
+    }
+
+    /// What the previous versions left in Redis for a task card.
+    #[test]
+    fn a_state_stored_without_the_failure_is_still_readable() {
+        let stored = r#"{"currentHost":"web","hostsDone":1,"hostsTotal":1,
+            "startDate":"2026-12-01T03:00:00+01:00","progressCurrent":5,"progressMax":5,
+            "fileCount":1,"archiveSize":5,"failedHosts":["web"],"cancelled":false,
+            "hostStates":[{"hostname":"web","executionState":"failed","progressCurrent":5,
+            "progressMax":5,"fileCount":1,"archiveSize":null}]}"#;
+        let state: ArchiveState = serde_json::from_str(stored).unwrap();
+        assert_eq!(state.failed_hosts, ["web"]);
+        assert_eq!(state.host_states[0].failure, None);
+    }
+
+    #[test]
+    fn the_failure_of_a_host_goes_through_redis() {
+        let host = ArchiveHostState {
+            failure: Some(ArchiveHostFailure {
+                hostname: "web".into(),
+                message: "1 of 2 entries skipped".into(),
+                skipped: vec![ArchiveSkippedEntries {
+                    error_type: ArchiveErrorType::PoolUnreadable as i32,
+                    count: 1,
+                }],
+            }),
+            ..Default::default()
+        };
+        let stored = serde_json::to_string(&host).unwrap();
+        let read: ArchiveHostState = serde_json::from_str(&stored).unwrap();
+        assert_eq!(read.failure, host.failure);
     }
 
     #[test]

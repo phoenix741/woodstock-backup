@@ -5,12 +5,13 @@ use eyre::{eyre, Result, WrapErr};
 use indicatif::HumanBytes;
 use tracing::{error, info};
 use woodstock::archiving::{
-    dir_sync::{diff_host_dir_archive, sync_host_dir_archive},
-    tar_writer::{archive_path_for, checksum_path_for, sha256_hex_of_file, write_host_tar_archive},
+    archive_host,
+    dir_sync::diff_host_dir_archive,
+    tar_writer::{archive_path_for, checksum_path_for, sha256_hex_of_file},
     with_destination_lock, ArchiveRunStatus,
 };
 use woodstock::config::{ArchiveFormat, ArchivingConfig};
-use woodstock::EntryType;
+use woodstock::{ArchiveHostFailure, EntryType};
 
 use super::CliServiceState;
 
@@ -101,9 +102,12 @@ pub async fn verify_archive_profile(
 /// or due — this is both the manual `ws_console archive run` entry point and
 /// the exact command a USB-hotplug udev rule would invoke.
 ///
+/// A host is failed under the same conditions as in `job_worker`, and the
+/// reason is printed.
+///
 /// # Errors
 /// Returns an error if the profile is unknown, if no host resolves, or if
-/// writing the archive for a selected host fails.
+/// a selected host is failed, even though its archive is only missing some entries.
 pub async fn run_archive_profile(
     state: &CliServiceState,
     profile_name: &str,
@@ -142,65 +146,19 @@ pub async fn run_archive_profile(
         // export across many hosts should keep going on the ones it can still reach, same as
         // the scheduled equivalent (`handle_archive_run`), instead of a single problem host
         // silently aborting every host after it with no indication the rest were skipped.
-        let write = |write_token| async {
-            match profile.format {
-                ArchiveFormat::Tar(_)
-                | ArchiveFormat::TarGz(_)
-                | ArchiveFormat::TarXz(_)
-                | ArchiveFormat::TarZstd(_) => {
-                    let output = write_host_tar_archive(
-                        &state.backups,
-                        &state.config.path.pool_path,
-                        &hostname,
-                        &backup,
-                        &profile.destination,
-                        profile.format,
-                        None,
-                        write_token,
-                    )
-                    .await
-                    .wrap_err_with(|| format!("Failed to archive host '{hostname}'"))?;
-
-                    info!("Archived {hostname} -> {:?}", output.archive_path);
-                    if let Some(checksum_path) = output.checksum_path {
-                        info!("Checksum written to {checksum_path:?}");
-                    }
-                }
-                ArchiveFormat::Dir => {
-                    let output = sync_host_dir_archive(
-                        &state.backups,
-                        &state.config.path.pool_path,
-                        &hostname,
-                        &backup,
-                        &profile.destination,
-                        None,
-                        write_token,
-                    )
-                    .await
-                    .wrap_err_with(|| format!("Failed to sync host '{hostname}'"))?;
-
-                    info!(
-                        "Synced {hostname} -> {:?} (+{} ~{} -{}{})",
-                        output.destination,
-                        output.added,
-                        output.modified,
-                        output.removed,
-                        if output.skipped > 0 || output.cancelled {
-                            format!(
-                                ", {} skipped{}",
-                                output.skipped,
-                                if output.cancelled { ", cancelled" } else { "" }
-                            )
-                        } else {
-                            String::new()
-                        }
-                    );
-                }
-            }
-            Ok(())
+        let write = |write_token| {
+            archive_host(
+                &state.backups,
+                &state.config.path.pool_path,
+                &hostname,
+                &backup,
+                &profile,
+                None,
+                write_token,
+            )
         };
         // Same lock as `job_worker`: a scheduled run may be writing there right now.
-        let host_result: Result<()> = with_destination_lock(
+        let host_result = with_destination_lock(
             &state.config.redis_url(),
             &profile.destination,
             &hostname,
@@ -209,8 +167,12 @@ pub async fn run_archive_profile(
         )
         .await;
 
-        if let Err(err) = host_result {
-            error!("{err:#}");
+        let failure = match host_result {
+            Ok(output) => output.into_failure(&hostname),
+            Err(err) => Some(ArchiveHostFailure::from_error(&hostname, &err)),
+        };
+        if let Some(failure) = failure {
+            error!("Archive failed for host '{hostname}': {failure}");
             failed_hosts.push(hostname);
         }
 
@@ -302,7 +264,13 @@ mod tests {
     use chrono::Local;
     use std::{path::Path, sync::Arc};
     use tokio_util::sync::CancellationToken;
-    use woodstock::config::{Backup, BackupStatus, Backups, Configuration, Hosts, Scheduler};
+    use woodstock::config::{
+        Backup, BackupStatus, Backups, Configuration, Hosts, Scheduler, ShareRecord,
+        ShareSnapshotMethod,
+    };
+    use woodstock::proto::save_file;
+    use woodstock::utils::compression::CompressionFormat;
+    use woodstock::{FileManifest, FileManifestStat, FileManifestType};
 
     fn completed_backup() -> Backup {
         Backup {
@@ -358,6 +326,59 @@ mod tests {
             .await
             .unwrap();
         state
+    }
+
+    /// Same rule as for `job_worker`, whatever the format.
+    #[tokio::test]
+    async fn a_manual_run_fails_if_some_content_is_lost() {
+        for format in ["tar", "dir"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let hostname = tmp.path().file_name().unwrap().to_string_lossy();
+            let state = state_with_one_backup(tmp.path(), &hostname).await;
+            let archiving = &state.config.path.config_path_archiving;
+            let profile = tokio::fs::read_to_string(archiving).await.unwrap();
+            let profile = profile.replace("type: tar", &format!("type: {format}"));
+            tokio::fs::write(archiving, profile).await.unwrap();
+
+            let backup = state.backups.get_last_backup(&hostname).await.unwrap();
+            let directory = state
+                .backups
+                .get_backup_destination_directory(&hostname, backup.id);
+            tokio::fs::create_dir_all(directory).await.unwrap();
+            let share = ShareRecord {
+                path: "/share".into(),
+                snapshot_method: ShareSnapshotMethod::None,
+                snapshot_failure_reason: None,
+            };
+            state
+                .backups
+                .add_backup_share_record(&hostname, backup.id, share)
+                .await
+                .unwrap();
+            let lost = FileManifest {
+                path: b"lost".to_vec(),
+                stats: Some(FileManifestStat {
+                    file_type: FileManifestType::RegularFile as i32,
+                    ..Default::default()
+                }),
+                chunks: vec![vec![0xAA; 32]],
+                ..Default::default()
+            };
+            let manifest = state.backups.get_manifest(&hostname, backup.id, "/share");
+            save_file(
+                &manifest.manifest_path,
+                futures::stream::iter([lost]),
+                false,
+                CompressionFormat::Zstd,
+            )
+            .await
+            .unwrap();
+
+            let error = run_archive_profile(&state, "manual", Some(&hostname))
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("1/1 host(s) failed"), "{error}");
+        }
     }
 
     #[tokio::test]

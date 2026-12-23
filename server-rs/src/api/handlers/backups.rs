@@ -12,6 +12,7 @@ use std::convert::Infallible;
 use tracing::{debug, Instrument};
 use uuid::Uuid;
 
+use super::log_file::{read_log, LogRead};
 use crate::api::{dto::Backup, ApiError, ApiResult, ApiServerState};
 use crate::auth::authz::CurrentUser;
 
@@ -203,7 +204,7 @@ pub async fn get_backup_log(
         .get_log_directory(&name, backup_id)
         .join("backup.log");
 
-    stream_or_read_log(&filename, tailable).await
+    read_log(&filename, LogRead::following(tailable)).await
 }
 
 /// Get the error log of a backup (static or tail)
@@ -249,7 +250,7 @@ pub async fn get_backup_error_log(
         .get_backup_destination_directory(&name, backup_id)
         .join("backup-error.log");
 
-    stream_or_read_log(&filename, tailable).await
+    read_log(&filename, LogRead::following(tailable)).await
 }
 
 /// Get the xferLog for a backup/share
@@ -312,130 +313,4 @@ pub async fn get_backup_xfer_log(
         .body(Body::from_stream(ReceiverStream::new(rx)))
         .map_err(|e| ApiError::InternalServerError(e.to_string()))?;
     Ok(resp)
-}
-
-async fn stream_or_read_log(path: &std::path::Path, tailable: bool) -> ApiResult<Response> {
-    if tailable {
-        // Streaming continu comme 'tail -f' :
-        // 1) envoyer tout le contenu actuel depuis le début
-        // 2) surveiller les ajouts et pousser les nouveaux octets
-        use axum::body::Bytes;
-        use tokio::io::{AsyncReadExt, AsyncSeekExt};
-        use tokio_stream::wrappers::ReceiverStream;
-
-        let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::convert::Infallible>>(64);
-        let path_clone = path.to_path_buf();
-
-        tokio::spawn(
-            async move {
-                let res: eyre::Result<()> = async {
-                    use std::time::Duration;
-                    use tokio::fs::File;
-                    use tokio::io::SeekFrom;
-
-                    // Ouvrir le fichier et envoyer son contenu existant
-                    let mut file = File::open(&path_clone).await?;
-                    let mut pos: u64 = 0;
-
-                    // Lire le contenu initial par chunks
-                    let mut buf = vec![0u8; 8 * 1024];
-                    loop {
-                        let n = file.read(&mut buf).await?;
-                        if n == 0 {
-                            break;
-                        }
-                        if tx
-                            .send(Ok(Bytes::copy_from_slice(&buf[..n])))
-                            .await
-                            .is_err()
-                        {
-                            return Ok(()); // Client déconnecté
-                        }
-                        pos += n as u64;
-                    }
-
-                    // Boucle de surveillance des ajouts
-                    let mut interval = tokio::time::interval(Duration::from_millis(500));
-                    loop {
-                        interval.tick().await;
-
-                        // Si le fichier a été tronqué ou remplacé, réouvrir et repartir du début
-                        let meta = match tokio::fs::metadata(&path_clone).await {
-                            Ok(m) => m,
-                            Err(e) => {
-                                // Fichier supprimé ou inaccessible : arrêter proprement
-                                tracing::warn!(
-                                    "Log file {:?} is not accessible anymore: {}",
-                                    path_clone,
-                                    e
-                                );
-                                break;
-                            }
-                        };
-                        let size = meta.len();
-
-                        if size < pos {
-                            // Troncature/rotation : réouvrir et repartir de 0
-                            file = File::open(&path_clone).await?;
-                            pos = 0;
-                        }
-
-                        if size > pos {
-                            file.seek(SeekFrom::Start(pos)).await?;
-
-                            let mut remaining = size - pos;
-                            while remaining > 0 {
-                                let to_read = std::cmp::min(remaining, buf.len() as u64) as usize;
-                                let n = file.read(&mut buf[..to_read]).await?;
-                                if n == 0 {
-                                    break;
-                                }
-                                if tx
-                                    .send(Ok(Bytes::copy_from_slice(&buf[..n])))
-                                    .await
-                                    .is_err()
-                                {
-                                    return Ok(()); // Client déconnecté
-                                }
-                                pos += n as u64;
-                                remaining -= n as u64;
-                            }
-                        }
-                    }
-
-                    Ok(())
-                }
-                .await;
-
-                if let Err(e) = res {
-                    tracing::error!("Failed to tail log file {:?}: {}", path_clone, e);
-                }
-            }
-            .in_current_span(),
-        );
-
-        let stream = ReceiverStream::new(rx);
-        let body = Body::from_stream(stream);
-
-        let resp = Response::builder()
-            .status(StatusCode::OK)
-            .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
-            .header(header::CACHE_CONTROL, "no-cache")
-            .header("X-Accel-Buffering", "no") // Nginx: disable buffering pour streaming temps réel
-            .body(body)
-            .map_err(|e| ApiError::InternalServerError(e.to_string()))?;
-        Ok(resp)
-    } else {
-        // Lecture statique complète du fichier
-        let content = tokio::fs::read(path)
-            .await
-            .map_err(|e| ApiError::NotFound(format!("Log file not found: {}", e)))?;
-
-        let resp = Response::builder()
-            .status(StatusCode::OK)
-            .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
-            .body(Body::from(content))
-            .map_err(|e| ApiError::InternalServerError(e.to_string()))?;
-        Ok(resp)
-    }
 }

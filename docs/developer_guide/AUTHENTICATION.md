@@ -148,6 +148,8 @@ owners:
 - Live subscriptions (`jobUpdated`, `backupUpdated`) are filtered per-item, not just at
   connection time, so an unfiltered `jobUpdated` subscription (no `host` argument) never
   streams another user's job.
+- The logs of the archive jobs (`GET /api/archive-jobs/{job_id}/log/...`) are **admin-only**:
+  a run covers hosts of several owners.
 - The host-client-download endpoint (`GET /api/hosts/{name}/client`) is **admin-only**
   even for a host's own owner: it hands out a fresh mTLS agent-enrollment bundle
   (certificate + password), which is a materially different privilege than viewing

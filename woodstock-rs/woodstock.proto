@@ -68,14 +68,40 @@ message HashConversionInformation {
   ChunkAlgorithm algorithm = 2;
 }
 
+// Why an entry is missing from an archive. For display only: nothing may depend on it.
+enum ArchiveErrorType {
+  ARCHIVE_ERROR_TYPE_OTHER              = 0;
+  ARCHIVE_ERROR_TYPE_POOL_UNREADABLE    = 1;
+  ARCHIVE_ERROR_TYPE_PERMISSION_DENIED  = 2;
+  ARCHIVE_ERROR_TYPE_NO_SPACE           = 3;
+  ARCHIVE_ERROR_TYPE_READ_ONLY          = 4;
+  ARCHIVE_ERROR_TYPE_CONFLICT           = 5;
+  ARCHIVE_ERROR_TYPE_NOT_FOUND          = 6;
+}
+
+message ArchiveSkippedEntries {
+  ArchiveErrorType error_type = 1;
+  uint64           count      = 2;
+}
+
+message ArchiveHostFailure {
+  string                         hostname = 1;
+  string                         message  = 2;
+  repeated ArchiveSkippedEntries skipped  = 3;
+}
+
 message EventArchiveInformation {
   string          profile_name = 1;
   uint64          hosts_total  = 2;
   uint64          hosts_done   = 3;
-  repeated string failed_hosts = 4;
+  // Only in the events written before `host_failures`: no longer written.
+  repeated string deprecated_failed_hosts = 4;
   uint64          file_count   = 5;
   uint64          archive_size = 6;
   bool            cancelled    = 7;
+  // Empty in the events written before this field existed.
+  string          job_id       = 8;
+  repeated ArchiveHostFailure host_failures = 9;
 }
 
 message Event {

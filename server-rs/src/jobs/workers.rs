@@ -19,8 +19,8 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn, Instrument};
 use woodstock::archiving::{
-    with_destination_lock, ArchiveHostExecutionState, ArchiveHostState, ArchiveProgressCounters,
-    ArchiveRunStatus, ArchiveState,
+    archive_host, with_destination_lock, ArchiveHostExecutionState, ArchiveHostState,
+    ArchiveProgressCounters, ArchiveRunStatus, ArchiveState, HostArchiveOutput,
 };
 use woodstock::config::{Context, DEFAULT_CHANNEL_BUFFER_SIZE};
 use woodstock::events::{create_event_archive_end, create_event_archive_start};
@@ -39,6 +39,7 @@ use woodstock::server::progression::BackupProgression;
 use woodstock::statistics::{disk_stats::append_disk_history, instant_stats::get_space};
 use woodstock::utils::cron_due::next_due_at;
 use woodstock::utils::lock_redis::{HostLockOperation, LockOperation, PoolLockRedis, LOCK_TTL};
+use woodstock::ArchiveHostFailure;
 
 fn lock_lost_error(profile_name: &str) -> eyre::Report {
     eyre!("lost the lock on archive profile '{profile_name}' (host likely suspended)")
@@ -1169,6 +1170,7 @@ impl JobExecutors {
                     progress_max: *host_max,
                     file_count: 0,
                     archive_size: None,
+                    failure: None,
                 })
                 .collect(),
         };
@@ -1182,6 +1184,7 @@ impl JobExecutors {
             context.source,
             &job.profile_name,
             hosts_total,
+            &task_id.to_string(),
         )
         .await
         {
@@ -1192,7 +1195,7 @@ impl JobExecutors {
 
         // One token for the whole run, not per host: cancelling stops the
         // host currently writing (tar-family, mid-write — see
-        // `archive_one_host`'s doc comment) and skips every host not yet
+        // `write_host_tar_archive`) and skips every host not yet
         // started, exactly like the other two job types.
         let (cancel_token, cancel_watcher) =
             spawn_cancel_watcher(redis_client.clone(), task_id.to_string());
@@ -1213,7 +1216,7 @@ impl JobExecutors {
             let (host_start_bytes, host_start_files) = counters.snapshot();
 
             // Destination lock first, host lock second — see `with_destination_lock`.
-            let host_result: Result<Option<u64>> = with_destination_lock(
+            let host_result: Result<HostArchiveOutput> = with_destination_lock(
                 &redis_url,
                 &profile.destination,
                 &hostname,
@@ -1243,17 +1246,16 @@ impl JobExecutors {
                         host_start_files,
                         &counters,
                     );
-                    let result = self
-                        .archive_one_host(
-                            &task_id,
-                            &state,
-                            &profile,
-                            &hostname,
-                            &backup,
-                            &counters,
-                            write_token,
-                        )
-                        .await;
+                    let result = archive_host(
+                        &state.backups,
+                        &state.config.path.pool_path,
+                        &hostname,
+                        &backup,
+                        &profile,
+                        Some(counters.clone()),
+                        write_token,
+                    )
+                    .await;
                     ticker.abort();
                     result
                 },
@@ -1277,36 +1279,48 @@ impl JobExecutors {
             // just the bytes this host actually synced to the destination —
             // see the format mapping on `ArchiveHostState::archive_size`.
             run_state.host_states[index].archive_size = match &host_result {
-                Ok(Some(size)) => Some(*size),
-                Ok(None) => Some(run_state.host_states[index].progress_current),
+                Ok(output) => Some(
+                    output
+                        .archive_size
+                        .unwrap_or(run_state.host_states[index].progress_current),
+                ),
                 Err(_) => None,
             };
             if let Some(size) = run_state.host_states[index].archive_size {
                 run_state.archive_size += size;
             }
             let was_cancelled = cancel_token.is_cancelled() && !lock_lost.is_cancelled();
-            run_state.host_states[index].execution_state = match &host_result {
-                Err(_) if was_cancelled => {
-                    // The write error is the cancel itself (see `run_writer`
-                    // in tar_writer.rs) — not a real failure, so it's kept
-                    // out of `failed_hosts` (which drives a "N host(s)
-                    // failed" warning UI treatment).
-                    info!(
-                        "[{}] Archive cancelled by user while archiving host '{}'",
-                        task_id, hostname
-                    );
-                    ArchiveHostExecutionState::Cancelled
-                }
-                Err(e) => {
-                    warn!(
-                        "[{}] Archive failed for host '{}' (profile '{}'): {}",
-                        task_id, hostname, job.profile_name, e
-                    );
-                    run_state.failed_hosts.push(hostname);
-                    ArchiveHostExecutionState::Failed
-                }
-                Ok(_) => ArchiveHostExecutionState::Success,
+            let (execution_state, failure) = match host_result {
+                // Stopped by the user: not a real failure, so it's kept out of
+                // `failed_hosts` (which drives a "N host(s) failed" warning UI treatment).
+                // A tar archive reports a cancel as an error (see `run_writer`
+                // in tar_writer.rs), a directory mirror does not.
+                Ok(output) if output.cancelled => (ArchiveHostExecutionState::Cancelled, None),
+                Err(_) if was_cancelled => (ArchiveHostExecutionState::Cancelled, None),
+                Ok(output) => match output.into_failure(&hostname) {
+                    Some(failure) => (ArchiveHostExecutionState::Failed, Some(failure)),
+                    None => (ArchiveHostExecutionState::Success, None),
+                },
+                Err(e) => (
+                    ArchiveHostExecutionState::Failed,
+                    Some(ArchiveHostFailure::from_error(&hostname, &e)),
+                ),
             };
+            if execution_state == ArchiveHostExecutionState::Cancelled {
+                info!(
+                    "[{}] Archive cancelled by user while archiving host '{}'",
+                    task_id, hostname
+                );
+            }
+            if let Some(failure) = &failure {
+                warn!(
+                    "[{}] Archive failed for host '{}' (profile '{}'): {}",
+                    task_id, hostname, job.profile_name, failure.message
+                );
+                run_state.failed_hosts.push(hostname);
+            }
+            run_state.host_states[index].execution_state = execution_state;
+            run_state.host_states[index].failure = failure;
 
             self.publish_archive_progress(&task_id, &run_state).await;
 
@@ -1338,10 +1352,15 @@ impl JobExecutors {
             &job.profile_name,
             hosts_total,
             run_state.hosts_done,
-            &run_state.failed_hosts,
+            run_state
+                .host_states
+                .iter()
+                .filter_map(|host| host.failure.clone())
+                .collect(),
             run_state.file_count,
             run_state.archive_size,
             run_state.cancelled,
+            &task_id.to_string(),
         )
         .await
         {
@@ -1363,101 +1382,6 @@ impl JobExecutors {
             return Err(lock_lost_error(&job.profile_name));
         }
         Ok(true)
-    }
-
-    /// Archives a single host — tar-family or `dir`, dispatched on
-    /// `profile.format`. The caller owns the progress ticker around this
-    /// call; `counters` is updated per-entry, synchronously, from inside the
-    /// writer itself. Returns the host's final archive size when the format
-    /// reports one directly (tar-family, post-compression); `Dir` returns
-    /// `None` since there is no single archive file — the caller derives its
-    /// archive size from `counters` instead (see call site).
-    /// `cancel_token`: consulted mid-write for tar-family formats (checked
-    /// once per manifest entry inside `write_host_tar_archive`'s writer
-    /// thread — a truncated tar is cleaned up via the same path as a write
-    /// error) and, per-entry, inside `sync_host_dir_archive`'s dispatch/
-    /// materialize pipeline for `Dir` — either way a cancel stops the host
-    /// currently in progress without waiting for it to finish, and no
-    /// further host starts.
-    async fn archive_one_host(
-        &self,
-        task_id: &TaskId,
-        state: &Data<Arc<ApiWorkerState>>,
-        profile: &woodstock::config::ArchiveProfile,
-        hostname: &str,
-        backup: &woodstock::config::Backup,
-        counters: &Arc<ArchiveProgressCounters>,
-        cancel_token: CancellationToken,
-    ) -> Result<Option<u64>> {
-        match profile.format {
-            woodstock::config::ArchiveFormat::Tar(_)
-            | woodstock::config::ArchiveFormat::TarGz(_)
-            | woodstock::config::ArchiveFormat::TarXz(_)
-            | woodstock::config::ArchiveFormat::TarZstd(_) => {
-                woodstock::archiving::tar_writer::write_host_tar_archive(
-                    &state.backups,
-                    &state.config.path.pool_path,
-                    hostname,
-                    backup,
-                    &profile.destination,
-                    profile.format,
-                    Some(counters.clone()),
-                    cancel_token,
-                )
-                .await
-                .map(|output| {
-                    info!(
-                        "[{}] Archived {} -> {:?}",
-                        task_id, hostname, output.archive_path
-                    );
-                    Some(output.archive_size)
-                })
-                .map_err(|e| eyre!(e.to_string()))
-            }
-            woodstock::config::ArchiveFormat::Dir => {
-                woodstock::archiving::dir_sync::sync_host_dir_archive(
-                    &state.backups,
-                    &state.config.path.pool_path,
-                    hostname,
-                    backup,
-                    &profile.destination,
-                    Some(counters.clone()),
-                    cancel_token,
-                )
-                .await
-                .map_err(|e| eyre!(e.to_string()))
-                .and_then(|output| {
-                    info!(
-                        "[{}] Synced {} -> {:?} (+{} ~{} -{}, skipped {}{})",
-                        task_id,
-                        hostname,
-                        output.destination,
-                        output.added,
-                        output.modified,
-                        output.removed,
-                        output.skipped,
-                        if output.cancelled { ", cancelled" } else { "" }
-                    );
-                    // Entries that failed to materialize (permission denied,
-                    // missing pool chunk, ...) are logged as `error!` where
-                    // they happen but don't abort the sync — every other
-                    // entry still gets a best-effort attempt. Surfacing that
-                    // here as an `Err` is what makes the host actually show
-                    // up as failed (`ArchiveHostExecutionState::Failed` /
-                    // `failed_hosts`, below) instead of a silent `Success`
-                    // despite files never landing on disk.
-                    if output.skipped > 0 {
-                        Err(eyre!(
-                            "{} entr{} failed to materialize (see archive log)",
-                            output.skipped,
-                            if output.skipped == 1 { "y" } else { "ies" }
-                        ))
-                    } else {
-                        Ok(None)
-                    }
-                })
-            }
-        }
     }
 
     /// Spawns a ~1s ticker publishing `counters`' live bytes/files values for

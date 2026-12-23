@@ -29,6 +29,7 @@ use tracing::{error, info, warn, Instrument};
 
 use super::archive_reader_worker_count;
 use super::confined_dir::{ConfinedDir, OnDisk};
+use super::failure::SkippedEntries;
 use super::fs_materialize;
 use super::mirror_layout::MirrorLayout;
 use super::tar_writer::ArchiveProgressCounters;
@@ -51,7 +52,10 @@ pub struct DirSyncOutput {
     /// share, those specific entries are excluded from that share's committed
     /// archive manifest (see [`sync_host_dir_archive`]) so the next run retries just
     /// them, instead of silently treating them as done.
-    pub skipped: usize,
+    pub skipped: SkippedEntries,
+    /// Entries of the backup, plus the removals attempted: what
+    /// [`Self::skipped`] is a part of.
+    pub entries_total: u64,
     /// Whether the run stopped early because of a user cancel — some shares
     /// may not have been processed at all.
     pub cancelled: bool,
@@ -128,14 +132,17 @@ enum MaterializeOutcome {
     },
     Skipped {
         path: PathBuf,
+        /// Why it is not there. `None` if the run was cancelled before.
+        failure: Option<eyre::Report>,
         previous: Option<Box<FileManifest>>,
     },
 }
 
 impl MaterializeOutcome {
-    fn skipped(change: ManifestChange) -> Self {
+    fn skipped(change: ManifestChange, failure: Option<eyre::Report>) -> Self {
         Self::Skipped {
             path: change.manifest.path(),
+            failure,
             previous: change.previous,
         }
     }
@@ -147,7 +154,8 @@ struct ShareTotals {
     added: usize,
     modified: usize,
     removed: usize,
-    skipped: usize,
+    skipped: SkippedEntries,
+    entries_total: u64,
     /// Manifest paths of the `Add`/`Modify` that are not on the disk, with
     /// the entry that a `Modify` was to replace.
     failed: HashMap<PathBuf, Option<Box<FileManifest>>>,
@@ -252,6 +260,7 @@ async fn apply_changes(
     } = context;
     let mut lanes = Lanes::spawn(context);
     let mut refused = Vec::new();
+    let mut refused_summary = SkippedEntries::default();
 
     pin_mut!(changes);
     let mut first_removal = None;
@@ -272,14 +281,16 @@ async fn apply_changes(
             }
             Err(err) => {
                 let path = change.manifest.path();
-                error!("Skipping {path:?} in dir archive for {hostname} (share {share}): {err}");
+                error!("Skipping {path:?} in dir archive for {hostname} (share {share}): {err:#}");
+                refused_summary.record(&err);
                 refused.push((path, change.previous));
             }
         }
     }
 
     let mut totals = lanes.finish().await?;
-    totals.skipped += refused.len();
+    totals.skipped.merge(refused_summary);
+    totals.entries_total = layout.entries_total();
     totals.failed.extend(refused);
 
     let mut next = first_removal;
@@ -300,14 +311,15 @@ async fn apply_changes(
             // It was archived elsewhere, if at all: nothing to retry.
             Err(refusal) => (Err(refusal), true),
         };
+        totals.entries_total += 1;
         match result {
             Ok(()) => totals.removed += 1,
             Err(err) => {
+                let path = manifest.path();
                 error!(
-                    "Skipping removal of {:?} in dir archive for {hostname} (share {share}): {err}",
-                    manifest.path()
+                    "Skipping removal of {path:?} in dir archive for {hostname} (share {share}): {err:#}"
                 );
-                totals.skipped += 1;
+                totals.skipped.record(&err);
                 if !forgotten {
                     totals.not_removed.push(manifest);
                 }
@@ -335,7 +347,8 @@ async fn apply_changes(
 /// Checked once per task, like `tar_writer::run_writer`'s own `cancel_token`
 /// check: once `cancel_token` fires, every task still queued on this lane is
 /// reported [`MaterializeOutcome::Skipped`] rather than materialized —
-/// consistent with a real failure, so the caller (see [`sync_host_dir_archive`]) treats a cancelled run exactly like a
+/// consistent with a real failure, so the caller (see
+/// [`sync_host_dir_archive`]) treats a cancelled run exactly like a
 /// partially-failed one.
 fn materialize_lane(
     mut dispatch_rx: mpsc::Receiver<MaterializeTask>,
@@ -348,7 +361,7 @@ fn materialize_lane(
         async move {
             while let Some(MaterializeTask { path, change }) = dispatch_rx.recv().await {
                 let outcome = if context.cancel_token.is_cancelled() {
-                    MaterializeOutcome::skipped(change)
+                    MaterializeOutcome::skipped(change, None)
                 } else {
                     materialize(context, path, change).await
                 };
@@ -374,10 +387,10 @@ async fn materialize(
     };
     if let Err(err) = result {
         error!(
-            "Skipping {path:?} in dir archive for {} (share {}): {err}",
+            "Skipping {path:?} in dir archive for {} (share {}): {err:#}",
             context.hostname, context.share
         );
-        return MaterializeOutcome::skipped(change);
+        return MaterializeOutcome::skipped(change, Some(err));
     }
 
     if let Some(progress) = &context.progress {
@@ -413,8 +426,14 @@ async fn aggregate_materialize_results(
                 }
                 totals.dir_permissions.extend(dir_permission);
             }
-            MaterializeOutcome::Skipped { path, previous } => {
-                totals.skipped += 1;
+            MaterializeOutcome::Skipped {
+                path,
+                failure,
+                previous,
+            } => {
+                if let Some(err) = failure {
+                    totals.skipped.record(&err);
+                }
                 totals.failed.insert(path, previous);
             }
         }
@@ -499,7 +518,8 @@ pub async fn sync_host_dir_archive(
         output.added += totals.added;
         output.modified += totals.modified;
         output.removed += totals.removed;
-        output.skipped += totals.skipped;
+        output.skipped.merge(totals.skipped);
+        output.entries_total += totals.entries_total;
         if cancel_token.is_cancelled() {
             output.cancelled = true;
             break;
@@ -512,7 +532,7 @@ pub async fn sync_host_dir_archive(
         output.added,
         output.modified,
         output.removed,
-        output.skipped,
+        output.skipped.total(),
         if output.cancelled { ", cancelled" } else { "" }
     );
 
@@ -533,7 +553,7 @@ async fn sync_share(
         ..
     } = context;
 
-    let layout = MirrorLayout::read(backup_manifest, share, all_shares, cancel_token).await;
+    let layout = MirrorLayout::read(backup_manifest, share, all_shares, cancel_token).await?;
     if cancel_token.is_cancelled() {
         return Ok(ShareTotals::default());
     }
@@ -579,7 +599,7 @@ async fn sync_share(
     // stream never got an outcome (`Applied` or `Skipped`) at all —
     // there is no way to tell which of `backup_manifest`'s entries they
     // were, so a partial commit can't be built safely.
-    let skipped = totals.skipped;
+    let skipped = totals.skipped.total();
     let plural = if skipped == 1 { "y" } else { "ies" };
     if cancel_token.is_cancelled() {
         warn!(
@@ -686,7 +706,7 @@ fn planned_changes<'a>(
             let archive_manifest = archive_manifest(&dest_root, share);
             let never_cancelled = CancellationToken::new();
             let layout =
-                MirrorLayout::read(&backup_manifest, share, &share_paths, &never_cancelled).await;
+                MirrorLayout::read(&backup_manifest, share, &share_paths, &never_cancelled).await?;
             let index = load_archive_manifest(host_dir.as_ref(), &archive_manifest).await?;
 
             let changes = compare_index_with_manifest(index, backup_manifest, |_| false);
@@ -956,7 +976,8 @@ mod tests {
         .unwrap();
         assert_eq!(first.added, 1, "the dir entry itself still materializes");
         assert_eq!(
-            first.skipped, 1,
+            first.skipped.total(),
+            1,
             "the file entry with a missing pool chunk is skipped, not applied"
         );
         assert!(!first.cancelled);
@@ -976,7 +997,8 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(
-            second.skipped, 1,
+            second.skipped.total(),
+            1,
             "the file entry, excluded from the committed archive manifest, is retried"
         );
         assert_eq!(
@@ -1088,7 +1110,7 @@ mod tests {
             resync.removed, 0,
             "the removal fails, it must not count as applied"
         );
-        assert_eq!(resync.skipped, 1);
+        assert_eq!(resync.skipped.total(), 1);
         assert!(
             hostname_dir.join("file.txt").exists(),
             "the removal genuinely failed — the file is still there"
@@ -1116,7 +1138,7 @@ mod tests {
             retry.removed, 1,
             "the carried-forward archive manifest entry must still trigger a Remove"
         );
-        assert_eq!(retry.skipped, 0);
+        assert_eq!(retry.skipped.total(), 0);
         assert!(!hostname_dir.join("file.txt").exists());
     }
 

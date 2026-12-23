@@ -32,6 +32,8 @@ This is the foundation of the project. It contains no executable binary (except 
   * `tar_writer.rs` (tar family), `dir_sync.rs` / `mirror_layout.rs` / `fs_materialize.rs` (`dir` format).
   * `confined_dir.rs` : `ConfinedDir`, file operations that never leave a directory.
   * `destination_lock.rs` : one writer per (destination, host).
+  * `host.rs` : `archive_host`, the archive of one host in any format, shared by `job_worker` and `ws_console`.
+  * `failure.rs` : why a host is failed, by type of error (see `ARCHIVING.md`, "Failures").
 * `src/config/` : **Configuration structures and metadata management**.
   * `Configuration` / `ConfigurationPath` (paths — overridable via environment variables).
   * `Backups` / `Hosts` (accessors for host/backup metadata).
@@ -62,9 +64,9 @@ Contains the application-level server implementation.
   * `scheduler.rs` : Event-driven + dynamic-wakeup scheduling process (single instance) — one unified loop drives hosts, archive profiles, and nightly maintenance, no Apalis cron.
   * `job_worker.rs` : Task execution process (backup, restore, maintenance).
 * `src/api/` : REST API logic.
-  * `handlers/` : HTTP controllers (hosts, backups, files, server, metrics).
+  * `handlers/` : HTTP controllers (hosts, backups, files, archive job logs, server, metrics).
   * `dto/` : Data Transfer Objects (backup, files, hosts, events, stats, queue, pool).
-  * `services/` : Business orchestration (hosts, backups, files, queue, metrics, certificate, server).
+  * `services/` : Business orchestration (hosts, backups, files, archive job logs, queue, metrics, certificate, server).
   * `state.rs` : `ApiServerState` injected into every handler.
   * `routes.rs` : Axum router with all REST routes.
 * `src/graphql/` : GraphQL layer (via `async-graphql`).

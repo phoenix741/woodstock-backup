@@ -15,7 +15,7 @@ use std::task::{Context, Poll};
 use async_compression::tokio::write::{GzipEncoder, XzEncoder, ZstdEncoder};
 use async_compression::Level;
 use bytes::Bytes;
-use eyre::{eyre, Result};
+use eyre::{eyre, Result, WrapErr};
 use futures::StreamExt;
 use tar::{Builder, EntryType as TarEntryType, Header};
 use tokio::fs::File;
@@ -27,6 +27,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, warn, Instrument};
 
 use super::archive_reader_worker_count;
+use super::failure::SkippedEntries;
 use crate::config::{ArchiveFormat, Backup, Backups, BUFFER_SIZE, DEFAULT_CHANNEL_BUFFER_SIZE};
 use crate::manifest::ManifestGuard;
 use crate::proto::ProtobufReader;
@@ -42,6 +43,13 @@ pub struct TarArchiveOutput {
     /// archive is fully flushed (post-compression) — distinct from the
     /// source bytes tallied in [`ArchiveProgressCounters::bytes`].
     pub archive_size: u64,
+    /// Entries missing from the archive although they should be in it: they were
+    /// refused because of their path, or their content could not be read. Each one was
+    /// `error!`-logged. The sockets and the links without a target are not among
+    /// them: a tar archive cannot hold the ones, the others hold nothing.
+    pub skipped: SkippedEntries,
+    /// Entries of the backup, archived or not.
+    pub entries_total: u64,
 }
 
 /// Byte and file counters shared between the reader/writer pipeline
@@ -163,7 +171,7 @@ pub async fn write_host_tar_archive(
     let archive_path = archive_path_for(destination_dir, hostname, format)?;
     let temp_path = temp_archive_path(&archive_path);
 
-    let checksum_hex = match write_tar_stream(
+    let stream = match write_tar_stream(
         &temp_path,
         format,
         pool_path,
@@ -175,7 +183,7 @@ pub async fn write_host_tar_archive(
     )
     .await
     {
-        Ok(checksum_hex) => checksum_hex,
+        Ok(stream) => stream,
         Err(err) => {
             // Only the temporary file was ever written to — whatever archive
             // (and checksum) already exists at `archive_path` from a
@@ -203,7 +211,7 @@ pub async fn write_host_tar_archive(
         }
     };
 
-    let checksum_path = match checksum_hex {
+    let checksum_path = match stream.checksum_hex {
         Some(hex_digest) => match write_checksum_file(&archive_path, &hex_digest).await {
             Ok(path) => Some(path),
             Err(e) => {
@@ -221,6 +229,8 @@ pub async fn write_host_tar_archive(
         archive_path,
         checksum_path,
         archive_size,
+        skipped: stream.skipped,
+        entries_total: stream.entries_total,
     })
 }
 
@@ -277,11 +287,25 @@ fn has_body(entry: &FileManifest) -> bool {
 /// `body_tx`. Never returns an error itself — a read failure is relayed as a
 /// message on the channel so the writer (which owns the tar stream) decides
 /// what it means, exactly like a successful chunk.
+///
+/// The chunks of a long file are all looked up first: one that is missing in the middle
+/// would otherwise only be noticed once the beginning is in the archive.
 async fn stream_body(
     entry: &FileManifest,
     pool_path: &Path,
     body_tx: mpsc::Sender<std::io::Result<Bytes>>,
 ) {
+    // A file of a single chunk fails before anything of it is written: only the longer ones
+    // have to be looked up first.
+    let checked = if entry.chunks.len() > 1 {
+        entry.check_chunks_stored(pool_path).await
+    } else {
+        entry.check_chunks_backed_up()
+    };
+    if let Err(err) = checked {
+        let _ = body_tx.send(Err(err)).await;
+        return;
+    }
     let mut reader = Box::pin(entry.open_from_pool(pool_path));
     loop {
         let mut buf = vec![0u8; BUFFER_SIZE];
@@ -318,7 +342,7 @@ async fn stream_body(
 /// An entry refused by `guard` is logged and left out: extracting it would write
 /// out of the directory the archive is extracted in.
 ///
-/// Returns `()`, not `Result`: any fatal error (a missing manifest, a broken
+/// Returns the refused entries, not a `Result`: any fatal error (a missing manifest, a broken
 /// manifest entry stream) is relayed as the *last* message on `header_tx`
 /// instead, so there's a single source of truth for "why did the run fail" —
 /// the writer, which is the one actually driving the tar stream. On such an
@@ -330,15 +354,17 @@ async fn dispatch_entries(
     guard: ManifestGuard,
     dispatch_txs: Vec<mpsc::Sender<(PathBuf, FileManifest)>>,
     header_tx: mpsc::Sender<Result<EntryMsg>>,
-) {
+) -> SkippedEntries {
+    let mut refused = SkippedEntries::default();
     let mut next_worker = 0usize;
     for (share_prefix, manifest) in shares {
         let mut reader =
             match ProtobufReader::<FileManifest>::new(&manifest.manifest_path, true).await {
                 Ok(reader) => reader,
                 Err(err) => {
-                    let _ = header_tx.send(Err(err.into())).await;
-                    return;
+                    let err = Err(err).wrap_err_with(|| unreadable_manifest(&share_prefix));
+                    let _ = header_tx.send(err).await;
+                    return refused;
                 }
             };
         let mut manifest_entries = reader.into_stream();
@@ -347,27 +373,28 @@ async fn dispatch_entries(
             let entry = match entry {
                 Ok(entry) => entry,
                 Err(err) => {
-                    let _ = header_tx.send(Err(err.into())).await;
-                    return;
+                    let err = Err(err).wrap_err_with(|| unreadable_manifest(&share_prefix));
+                    let _ = header_tx.send(err).await;
+                    return refused;
                 }
             };
             let archive_path = match guard.check(&share_prefix, &entry) {
                 Ok(archive_path) => archive_path,
                 Err(err) => {
-                    error!(
-                        "Skipping {:?} (in {share_prefix:?}) in archive: {err}",
-                        entry.path()
-                    );
+                    let path = entry.path();
+                    error!("Skipping {path:?} of {share_prefix:?} in archive: {err}");
+                    refused.record(&err.into());
                     continue;
                 }
             };
             let target = &dispatch_txs[next_worker % dispatch_txs.len()];
             next_worker += 1;
             if target.send((archive_path, entry)).await.is_err() {
-                return; // that worker's channel is closed — writer already aborted
+                return refused; // that worker's channel is closed — writer already aborted
             }
         }
     }
+    refused
 }
 
 /// One of the N parallel reader workers spawned by [`write_tar_stream`].
@@ -443,13 +470,18 @@ fn run_reader_worker(
 /// `run_reader`'s — which is what lets pool reads (in `run_reader`) and
 /// compression/disk writes (here) actually overlap instead of running
 /// strictly one after the other.
+///
+/// Also returns the entries whose content is missing from the archive.
 fn run_writer(
     mut header_rx: mpsc::Receiver<Result<EntryMsg>>,
     sync_writer: SyncIoBridge<Box<dyn AsyncWrite + Send + Unpin>>,
     progress: Option<Arc<ArchiveProgressCounters>>,
     cancel_token: CancellationToken,
     span: tracing::Span,
-) -> Result<SyncIoBridge<Box<dyn AsyncWrite + Send + Unpin>>> {
+) -> Result<(
+    SyncIoBridge<Box<dyn AsyncWrite + Send + Unpin>>,
+    SkippedEntries,
+)> {
     // Unlike `run_reader_worker`, this function's work (tar-building via
     // `append_entry`, including its `warn!`/`error!` calls) runs as plain
     // sync code interleaved between `block_on(header_rx.recv())` calls, not
@@ -462,6 +494,7 @@ fn run_writer(
     builder.mode(tar::HeaderMode::Complete);
 
     let handle = tokio::runtime::Handle::current();
+    let mut skipped = SkippedEntries::default();
 
     // Dropping `header_rx` (on every `return`/`?` below, including the
     // `StreamCorrupted` abort and this cancel check) is what unblocks the
@@ -489,20 +522,12 @@ fn run_writer(
             progress.as_deref(),
         ) {
             Ok(()) => {}
-            Err(AppendEntryError::Skippable(err)) => {
-                warn!("Skipping {:?} in archive: {err}", archive_path);
-            }
-            Err(AppendEntryError::ContentMissing(err)) => {
-                // Louder than `Skippable`: this isn't a benign, expected
-                // condition (an unsupported path, missing stats) — it means
-                // this file's content is genuinely absent from the archive.
+            Err(AppendEntryError::Skipped(err)) => {
                 // Nothing was written to the tar stream for it (see the peek
-                // in `append_entry`), so the run can safely continue, but an
-                // operator needs to notice this in their logs.
-                error!(
-                    "Skipping {:?} in archive (content unreadable): {err}",
-                    archive_path
-                );
+                // in `append_entry`), so the run can safely continue, but the
+                // archive lacks this entry: the host is reported as failed.
+                error!("Skipping {archive_path:?} in archive: {err:#}");
+                skipped.record(&err);
             }
             Err(AppendEntryError::StreamCorrupted(err)) => {
                 return Err(err.wrap_err(format!(
@@ -514,9 +539,10 @@ fn run_writer(
 
     builder.finish()?;
     let buffered_writer = builder.into_inner()?;
-    buffered_writer
+    let sync_writer = buffered_writer
         .into_inner()
-        .map_err(|err| eyre!("failed to flush tar archive buffer: {}", err.into_error()))
+        .map_err(|err| eyre!("failed to flush tar archive buffer: {}", err.into_error()))?;
+    Ok((sync_writer, skipped))
 }
 
 /// `AsyncWrite` wrapper that feeds every byte actually accepted by the
@@ -555,6 +581,17 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for HashingWriter<W> {
     }
 }
 
+fn unreadable_manifest(share_prefix: &Path) -> String {
+    format!("Cannot read the manifest of the share {share_prefix:?}")
+}
+
+/// What [`write_tar_stream`] wrote.
+struct TarStream {
+    checksum_hex: Option<String>,
+    skipped: SkippedEntries,
+    entries_total: u64,
+}
+
 /// Writes the tar/compressor stream and, when the format's `checksum` option
 /// is set, returns the archive's lowercase hex SHA-256 digest — computed
 /// inline via [`HashingWriter`] as bytes are written, not by re-reading the
@@ -568,7 +605,7 @@ async fn write_tar_stream(
     backup: &Backup,
     progress: Option<Arc<ArchiveProgressCounters>>,
     cancel_token: CancellationToken,
-) -> Result<Option<String>> {
+) -> Result<TarStream> {
     // Only the (small) list of shares is loaded up front — manifest entries
     // themselves are streamed one at a time by the reader task below, never
     // collected into memory.
@@ -587,6 +624,7 @@ async fn write_tar_stream(
     // matters to the others, so they are all read before the first entry is
     // written.
     let mut guard = ManifestGuard::new(shares.iter().map(|(prefix, _)| prefix.as_path()));
+    let mut entries_total = 0;
     for (share_prefix, manifest) in &shares {
         let entries = manifest.read_manifest_entries();
         futures::pin_mut!(entries);
@@ -595,6 +633,7 @@ async fn write_tar_stream(
                 return Err(eyre!("Archive cancelled by user"));
             }
             guard.register(share_prefix, &entry);
+            entries_total += 1;
         }
     }
 
@@ -672,11 +711,13 @@ async fn write_tar_stream(
         futures::future::join_all(worker_handles),
         writer_handle
     );
-    dispatch_joined?; // propagate a dispatcher-task panic
+    let refused = dispatch_joined?; // propagate a dispatcher-task panic
     for worker_joined in workers_joined {
         worker_joined?; // propagate a reader-worker-thread panic
     }
-    let sync_writer = writer_joined??; // propagate a writer-thread panic, then its Result
+    // propagate a writer-thread panic, then its Result
+    let (sync_writer, mut skipped) = writer_joined??;
+    skipped.merge(refused);
 
     let mut boxed = sync_writer.into_inner();
     boxed.shutdown().await?;
@@ -686,7 +727,11 @@ async fn write_tar_stream(
     // done being updated and safe to finalize here.
     let checksum_hex = hasher.map(|hasher| hex::encode(hasher.lock().unwrap().finalize()));
 
-    Ok(checksum_hex)
+    Ok(TarStream {
+        checksum_hex,
+        skipped,
+        entries_total,
+    })
 }
 
 /// Distinguishes `append_entry` failures that happened before any bytes were
@@ -699,16 +744,10 @@ async fn write_tar_stream(
 /// the whole archive run rather than continue writing into a corrupted
 /// stream.
 enum AppendEntryError {
-    /// Benign, expected condition (missing stats, a path `tar::Builder`
-    /// itself rejects) — logged quietly and skipped.
-    Skippable(eyre::Report),
-    /// A regular file's content could not be read at all — the pool chunk
-    /// for it is missing/unreadable, detected *before* writing anything to
-    /// the tar stream (see the peek in `append_entry`'s `RegularFile` arm),
-    /// so it's still safe to skip and continue. Distinct from `Skippable`
-    /// because it means real data loss for this one file, not a benign
-    /// structural quirk — logged loudly so it doesn't go unnoticed.
-    ContentMissing(eyre::Report),
+    /// The entry is not in the archive, and nothing was written for it: its
+    /// content cannot be read from the pool (see the peek in `append_entry`'s
+    /// `RegularFile` arm), it has no stats, or `tar::Builder` rejects its path.
+    Skipped(eyre::Report),
     StreamCorrupted(eyre::Report),
 }
 
@@ -749,6 +788,8 @@ impl<R: std::io::BufRead> std::io::BufRead for CountingReader<R> {
     }
 }
 
+/// Whatever is lost with an entry is an error. The ones that lose nothing (socket, link
+/// without a target, special node that a tar cannot describe) are only logged.
 fn append_entry<W: std::io::Write>(
     builder: &mut Builder<W>,
     archive_path: &Path,
@@ -760,7 +801,7 @@ fn append_entry<W: std::io::Write>(
         .stats
         .as_ref()
         .ok_or_else(|| eyre!("manifest entry has no stats"))
-        .map_err(AppendEntryError::Skippable)?;
+        .map_err(AppendEntryError::Skipped)?;
 
     let mut header = Header::new_gnu();
     // `stats.mode` carries the raw scanned `st_mode`, including file-type
@@ -795,7 +836,7 @@ fn append_entry<W: std::io::Write>(
             // aligned, so it's safe to skip.
             builder
                 .append_data(&mut header, archive_path, std::io::empty())
-                .map_err(|err| AppendEntryError::Skippable(eyre!(err)))?;
+                .map_err(|err| AppendEntryError::Skipped(eyre!(err)))?;
             if let Some(progress) = progress {
                 progress.files.fetch_add(1, Ordering::Relaxed);
             }
@@ -815,7 +856,7 @@ fn append_entry<W: std::io::Write>(
             // Same path-rejection reasoning as the `Directory` arm above.
             builder
                 .append_link(&mut header, archive_path, &target)
-                .map_err(|err| AppendEntryError::Skippable(eyre!(err)))?;
+                .map_err(|err| AppendEntryError::Skipped(eyre!(err)))?;
             if let Some(progress) = progress {
                 progress.files.fetch_add(1, Ordering::Relaxed);
             }
@@ -850,7 +891,7 @@ fn append_entry<W: std::io::Write>(
             // run. `fill_buf` doesn't consume anything, so the peeked bytes
             // are still there for `append_data` below to read normally.
             if let Err(err) = std::io::BufRead::fill_buf(&mut counting_reader) {
-                return Err(AppendEntryError::ContentMissing(eyre!(err)));
+                return Err(AppendEntryError::Skipped(err.into()));
             }
 
             header.set_entry_type(TarEntryType::Regular);
@@ -870,7 +911,7 @@ fn append_entry<W: std::io::Write>(
             // this entry. `pad_zeroes` pads to the *actual* copied length,
             // so a tar reader trusting the declared size will read into the
             // next entry's header — the same misalignment this whole
-            // Skippable/StreamCorrupted split exists to prevent. Bytes are
+            // Skipped/StreamCorrupted split exists to prevent. Bytes are
             // already committed at this point, so this can only be caught
             // after the fact, and the only safe response is to abort.
             let read_total = counting_reader.read_total;
@@ -886,41 +927,23 @@ fn append_entry<W: std::io::Write>(
                 progress.files.fetch_add(1, Ordering::Relaxed);
             }
         }
-        FileManifestType::Fifo => {
-            header.set_entry_type(TarEntryType::Fifo);
-            // Explicit, not `entry.size()`: a FIFO's `st_size` is unspecified by
-            // POSIX. `tar::Builder::append` pads the stream to the declared size,
+        FileManifestType::Fifo
+        | FileManifestType::BlockDevice
+        | FileManifestType::CharacterDevice => {
+            // Explicit, not `entry.size()`: the `st_size` of a special node is unspecified
+            // by POSIX. `tar::Builder::append` pads the stream to the declared size,
             // so a stray nonzero value here (with `std::io::empty()` as the body)
             // would misalign every entry written after this one.
             header.set_size(0);
-            builder
-                .append_data(&mut header, archive_path, std::io::empty())
-                .map_err(|err| AppendEntryError::Skippable(eyre!(err)))?;
-            if let Some(progress) = progress {
-                progress.files.fetch_add(1, Ordering::Relaxed);
-            }
-        }
-        FileManifestType::BlockDevice | FileManifestType::CharacterDevice => {
-            header.set_entry_type(if entry.file_mode() == FileManifestType::BlockDevice {
-                TarEntryType::Block
-            } else {
-                TarEntryType::Char
-            });
-            // Same reasoning as the `Fifo` arm above: a device node's `st_size` is
-            // unspecified, so the size must be forced to zero rather than trusted.
-            header.set_size(0);
-            let (major, minor) = decode_rdev(stats.rdev);
-            header
-                .set_device_major(major)
-                .map_err(|err| AppendEntryError::Skippable(eyre!(err)))?;
-            header
-                .set_device_minor(minor)
-                .map_err(|err| AppendEntryError::Skippable(eyre!(err)))?;
-            builder
-                .append_data(&mut header, archive_path, std::io::empty())
-                .map_err(|err| AppendEntryError::Skippable(eyre!(err)))?;
-            if let Some(progress) = progress {
-                progress.files.fetch_add(1, Ordering::Relaxed);
+            let result = set_special_node(&mut header, entry.file_mode(), stats.rdev)
+                .and_then(|()| builder.append_data(&mut header, archive_path, std::io::empty()));
+            match (result, progress) {
+                // It has no content to lose, as in a directory mirror.
+                (Err(err), _) => warn!("Skipping special node {archive_path:?} in archive: {err}"),
+                (Ok(()), Some(progress)) => {
+                    progress.files.fetch_add(1, Ordering::Relaxed);
+                }
+                (Ok(()), None) => {}
             }
         }
         FileManifestType::Socket => {
@@ -933,6 +956,24 @@ fn append_entry<W: std::io::Write>(
     }
 
     Ok(())
+}
+
+fn set_special_node(
+    header: &mut Header,
+    file_type: FileManifestType,
+    rdev: u64,
+) -> std::io::Result<()> {
+    header.set_entry_type(match file_type {
+        FileManifestType::BlockDevice => TarEntryType::Block,
+        FileManifestType::CharacterDevice => TarEntryType::Char,
+        _ => {
+            header.set_entry_type(TarEntryType::Fifo);
+            return Ok(());
+        }
+    });
+    let (major, minor) = decode_rdev(rdev);
+    header.set_device_major(major)?;
+    header.set_device_minor(minor)
 }
 
 /// Splits a raw `dev_t` (as returned by `MetadataExt::rdev()` on the scanning
@@ -2585,7 +2626,7 @@ mod tests {
     ///
     /// Uses the declared-size-mismatch fixture (not a missing chunk) to
     /// trigger `StreamCorrupted`, since a missing chunk is now caught by
-    /// `append_entry`'s peek and only ever produces `ContentMissing` — see
+    /// `append_entry`'s peek and only ever produces `Skipped` — see
     /// `pipeline_skips_many_broken_entries_without_hanging` below for the
     /// equivalent liveness proof on that (non-aborting) path.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2690,7 +2731,7 @@ mod tests {
     /// skipped-and-continued without the pipeline ever stalling — the
     /// reader keeps opening a fresh body channel per entry and the writer
     /// keeps draining `header_rx` in the same steady rhythm regardless of
-    /// how many entries in a row turn out to be `ContentMissing`. Wrapped in
+    /// how many entries in a row turn out to be `Skipped`. Wrapped in
     /// a timeout for the same reason as the abort case above.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn pipeline_skips_many_broken_entries_without_hanging() {

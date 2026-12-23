@@ -73,9 +73,13 @@ export const EventArchiveInformationFragment = graphql(/* GraphQL */ `
     profileName
     hostsTotal
     hostsDone
-    failedHosts
     fileCount
     archiveSize
     cancelled
+    jobId
+    hostFailures {
+      hostname
+      ...ArchiveHostFailure
+    }
   }
 `);

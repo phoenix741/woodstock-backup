@@ -6,15 +6,20 @@ mod common;
 
 use std::path::Path;
 
-use common::{dir, symlink, Fixture, HOST};
+use common::{dir, entry, symlink, Fixture, HOST};
 use tokio_util::sync::CancellationToken;
 use woodstock::archiving::tar_writer::write_host_tar_archive;
 use woodstock::config::{ArchiveFormat, Backup, TarOptions};
-use woodstock::FileManifest;
+use woodstock::{ArchiveErrorType, ArchiveHostFailure, FileManifest, FileManifestType};
 
 impl Fixture {
     /// Archives `backup`, and lists the entries as `path` or `path -> target`, sorted.
     async fn tar(&self, backup: &Backup) -> Vec<String> {
+        self.tar_with_failure(backup).await.0
+    }
+
+    /// Same as [`Self::tar`], with the reason why the host is failed.
+    async fn tar_with_failure(&self, backup: &Backup) -> (Vec<String>, Option<ArchiveHostFailure>) {
         let output = write_host_tar_archive(
             &self.backups,
             self.pool_path(),
@@ -43,7 +48,8 @@ impl Fixture {
             })
             .collect();
         entries.sort();
-        entries
+        let failure = ArchiveHostFailure::from_skipped(HOST, output.skipped, output.entries_total);
+        (entries, failure)
     }
 
     async fn tar_entries(&self, entries: Vec<FileManifest>) -> Vec<String> {
@@ -136,4 +142,68 @@ async fn the_target_of_a_link_is_kept_as_is() {
         "share/parent -> ../../x".to_string(),
     ];
     assert_eq!(host.tar_entries(entries).await, expected);
+}
+
+/// Wherever the lost chunk is in the file, and whether the backup knew it or not.
+#[tokio::test]
+async fn a_file_with_a_lost_chunk_fails_the_host_but_not_the_other_entries() {
+    let host = Fixture::new();
+    let mut first_lost = host.file("first-lost", b"content").await;
+    first_lost.chunks = vec![vec![0xAA; 32]];
+    let mut second_lost = host.file("second-lost", b"content").await;
+    second_lost.chunks.push(vec![0xBB; 32]);
+    let mut never_stored = host.file("never-stored", b"content").await;
+    never_stored.chunks.push(Vec::new());
+    let entries = vec![
+        host.file("before", b"before").await,
+        first_lost,
+        second_lost,
+        never_stored,
+        host.file("after", b"after").await,
+    ];
+    let backup = host.backup(entries).await;
+
+    let (entries, failure) = host.tar_with_failure(&backup).await;
+
+    assert_eq!(entries, ["share/after", "share/before"]);
+    let failure = failure.unwrap();
+    assert_eq!(failure.message, "3 of 5 entries skipped");
+    assert_eq!(failure.skipped.len(), 1);
+    let group = &failure.skipped[0];
+    assert_eq!(group.error_type(), ArchiveErrorType::PoolUnreadable);
+    assert_eq!(group.count, 3);
+}
+
+#[tokio::test]
+async fn an_entry_without_content_to_lose_does_not_fail_the_host() {
+    let host = Fixture::new();
+    let mut device = entry("device", FileManifestType::BlockDevice, 0o660);
+    device.stats.as_mut().unwrap().rdev = u64::MAX; // more than a header can hold
+    let entries = vec![
+        entry("socket", FileManifestType::Socket, 0o755),
+        symlink("no-target", ""),
+        device,
+    ];
+    let backup = host.backup(entries).await;
+    let (_, failure) = host.tar_with_failure(&backup).await;
+    assert_eq!(failure, None);
+}
+
+#[tokio::test]
+async fn a_refused_entry_fails_the_host() {
+    let host = Fixture::new();
+    let entries = vec![
+        host.file("../../parent", b"evil").await,
+        host.file("legit", b"content").await,
+    ];
+    let backup = host.backup(entries).await;
+
+    let (entries, failure) = host.tar_with_failure(&backup).await;
+
+    assert_eq!(entries, ["share/legit"]);
+    let failure = failure.unwrap();
+    assert_eq!(failure.message, "1 of 2 entries skipped");
+    let group = &failure.skipped[0];
+    assert_eq!(group.error_type(), ArchiveErrorType::Other);
+    assert_eq!(group.count, 1);
 }

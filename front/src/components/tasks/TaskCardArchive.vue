@@ -44,9 +44,9 @@
       </v-chip>
     </template>
 
-    <template v-if="hostStates.length > 0" #details>
+    <template v-if="hostStates.length > 0 || hasLog" #details>
       <v-container>
-        <v-row>
+        <v-row v-if="hostStates.length > 0">
           <v-col cols="12">
             <h4 class="text-subtitle-2 mb-3">
               <v-icon size="small" class="mr-2">mdi-server</v-icon>
@@ -87,9 +87,12 @@
               <div v-else-if="host.executionState === ArchiveHostExecutionState.Waiting" class="text-caption text-secondary">
                 Waiting to start...
               </div>
+
+              <ArchiveHostFailure v-if="host.failure" :failure="host.failure" />
             </div>
           </v-col>
         </v-row>
+        <ArchiveLog v-if="hasLog && jobId" :job-id="jobId" />
       </v-container>
     </template>
   </AbstractTaskCard>
@@ -105,6 +108,8 @@ import {
 } from '@/generated/graphql';
 import { toPercent, toNumber } from '@/components/hosts/hosts.utils';
 import filesize from '@/utils/filesize';
+import ArchiveHostFailure from '@/components/archiving/ArchiveHostFailure.vue';
+import ArchiveLog from '@/components/archiving/ArchiveLog.vue';
 import AbstractTaskCard from './AbstractTaskCard.vue';
 
 const { data, progress, status, jobId, failedReason, expanded } = defineProps<{
@@ -126,6 +131,8 @@ const hostsSummary = computed(() => {
 
 const failedHosts = computed(() => progress?.failedHosts ?? []);
 const hostStates = computed(() => progress?.hostStates ?? []);
+// Archive jobs are only listed to administrators, who are also the only ones allowed to read it.
+const hasLog = computed(() => !!jobId && status !== JobStatus.Created);
 
 // The job itself is only marked Failed for a structural problem (e.g. it
 // couldn't even start) — a per-host failure inside an otherwise-successful

@@ -40,7 +40,8 @@ use crate::{FileManifest, FileManifestType, SourceOs};
 /// Blocks on the filesystem: run it on a blocking thread.
 ///
 /// # Errors
-/// Returns an error if the filesystem entry cannot be created or written.
+/// Returns an error if the filesystem entry cannot be created or written, or if its content
+/// cannot be read (see [`PoolReadError`](crate::manifest::PoolReadError)).
 pub async fn materialize_entry(
     entry: &FileManifest,
     root: &ConfinedDir,
@@ -71,6 +72,8 @@ pub async fn materialize_entry(
             root.create_symlink(path, &vec_to_path(&entry.symlink))?;
         }
         FileManifestType::RegularFile | FileManifestType::Unknown => {
+            entry.check_chunks_backed_up()?;
+
             // Content is written to a temp sibling first, then renamed onto
             // `path` — renaming only needs write access to the parent directory, not to
             // `path` itself, so this sidesteps EACCES on a destination stuck at a
