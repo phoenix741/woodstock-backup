@@ -15,7 +15,6 @@ use tracing::warn;
 
 use super::confined_dir::{ConfinedDir, OnDisk};
 use super::dir_sync::archive_manifest;
-use crate::manifest::path_guard::relative_path;
 use crate::manifest::{IndexManifest, Manifest, ManifestGuard};
 use crate::utils::path::{safe_share_prefix, vec_to_path};
 use crate::{FileManifest, FileManifestType};
@@ -220,7 +219,7 @@ impl MirrorLayout {
     }
 
     fn locate(&self, entry: &FileManifest) -> Result<PathBuf> {
-        let path = self.share_root.join(relative_path(&entry.path())?);
+        let path = self.guard.locate(&self.share_root, entry)?;
         self.check_name(&path)?;
         Ok(path)
     }

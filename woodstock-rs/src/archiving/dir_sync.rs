@@ -10,9 +10,10 @@
 //! resulting `Add`/`Modify`/`Remove` entries are applied — no full re-copy.
 //!
 //! The archive manifest is trusted: a change made to the mirror by something
-//! else than a run is not looked for. Every access to the destination goes through a [`ConfinedDir`]: the
-//! content of a manifest cannot make a run touch anything out of
-//! `<dest>/<hostname>`.
+//! else than a run is not looked for. What the content of a manifest designates
+//! is only accessed through a [`ConfinedDir`], so that it cannot make a run
+//! touch anything out of `<dest>/<hostname>`. The archive manifests are read and
+//! written at their own path, which no entry of a backup can take.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -71,21 +72,17 @@ async fn load_archive_manifest(
     host_dir: Option<&ConfinedDir>,
     archive_manifest: &Manifest,
 ) -> Result<IndexManifest<FileManifest>> {
-    let mut index = IndexManifest::new();
     let (Some(host_dir), Some(name)) = (host_dir, archive_manifest.manifest_path.file_name())
     else {
-        return Ok(index);
+        return Ok(IndexManifest::new());
     };
     if host_dir.inspect(Path::new(name))? != OnDisk::File {
-        return Ok(index);
+        return Ok(IndexManifest::new());
     }
 
-    let entries = archive_manifest.read_manifest_entries();
-    pin_mut!(entries);
-    while let Some(entry) = entries.next().await {
-        index.add(entry);
-    }
-    Ok(index)
+    // Not `load_index`: it also applies a journal, a file that the share `/` may have
+    // written beside the archive manifests.
+    Ok(archive_manifest.load_index_without_journal().await)
 }
 
 /// Replaces the archive manifest of a share.

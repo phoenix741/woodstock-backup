@@ -131,7 +131,15 @@ impl ManifestGuard {
             .find(|ancestor| self.links.contains(&self.key(ancestor)))
     }
 
-    fn locate(&self, share_root: &Path, entry: &FileManifest) -> Result<PathBuf, RefusedPath> {
+    /// Where the path of `entry` leads, whether the entry is accepted or not.
+    ///
+    /// # Errors
+    /// Returns the reason if the path leads out of `share_root`.
+    pub(crate) fn locate(
+        &self,
+        share_root: &Path,
+        entry: &FileManifest,
+    ) -> Result<PathBuf, RefusedPath> {
         let path = relative_path(&entry.path())?;
         if self.windows_names {
             // `C:` inside a path is a drive for Windows, and never a valid name there.
