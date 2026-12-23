@@ -37,7 +37,7 @@ use crate::config::{Backup, Backups, DEFAULT_CHANNEL_BUFFER_SIZE};
 use crate::manifest::{compare_index_with_manifest, IndexManifest, Manifest, ManifestChange};
 use crate::proto::save_file;
 use crate::utils::compression::CompressionFormat;
-use crate::utils::path::{mangle, safe_share_prefix};
+use crate::utils::path::mangle;
 use crate::{EntryType, FileManifest, FileManifestJournalEntry, FileManifestType, SourceOs};
 
 /// Summary of one `dir`-mode sync run for a host.
@@ -261,7 +261,7 @@ async fn apply_changes(
     } = context;
     let mut lanes = Lanes::spawn(context);
     let mut refused = Vec::new();
-    let share_root = safe_share_prefix(share);
+    let share_root = layout.share_root();
     let mut refused_summary = SkippedEntries::default();
 
     pin_mut!(changes);
@@ -284,7 +284,7 @@ async fn apply_changes(
             Err(err) => {
                 let path = change.manifest.path();
                 error!("Skipping {path:?} in dir archive for {hostname} (share {share}): {err:#}");
-                refused_summary.record(&shown_path(&share_root, &path), &err);
+                refused_summary.record(&shown_path(share_root, &path), &err);
                 refused.push((path, change.previous));
             }
         }
@@ -321,7 +321,7 @@ async fn apply_changes(
                 error!(
                     "Skipping removal of {path:?} in dir archive for {hostname} (share {share}): {err:#}"
                 );
-                totals.skipped.record(&shown_path(&share_root, &path), &err);
+                totals.skipped.record(&shown_path(share_root, &path), &err);
                 if !forgotten {
                     totals.not_removed.push(manifest);
                 }
