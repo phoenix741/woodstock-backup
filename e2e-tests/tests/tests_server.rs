@@ -1,4 +1,5 @@
-use hyper_util::rt::TokioIo;
+mod common;
+
 use std::{path::PathBuf, sync::Arc, vec};
 
 use eyre::Result;
@@ -7,35 +8,18 @@ use tokio::{
     fs::File,
     io::{AsyncWriteExt, BufWriter},
 };
-use tonic::transport::{Endpoint, Server, Uri};
-use tower::service_fn;
 use woodstock::{
     config::{
         BackupStatus, Backups, Configuration, ConfigurationPath, Context, OptionalConfigurationPath,
     },
     server::{backup::save::BackupSave, client::grpc::BackupGrpcClient},
     utils::compression::CompressionFormat,
-    woodstock_client_service_client::WoodstockClientServiceClient,
-    woodstock_client_service_server::WoodstockClientServiceServer,
     ChunkAlgorithm, Share,
 };
-use woodstock_client_rs::config::{ClientConfig, ResolutionMode};
-use woodstock_client_rs::server::WoodstockClient;
-
-fn create_context() -> Context {
-    Context {
-        source: woodstock::EventSource::Cli,
-        username: None,
-    }
-}
 
 fn create_config() -> Configuration {
-    let redis_host = std::env::var("REDIS_HOST").unwrap_or_else(|_| "localhost".to_string());
     Configuration {
-        redis: woodstock::config::RedisConfiguration {
-            host: redis_host,
-            port: 6379,
-        },
+        redis: common::redis_configuration(),
         path: ConfigurationPath::new(
             PathBuf::from("./data/server"),
             OptionalConfigurationPath {
@@ -55,64 +39,9 @@ async fn server_and_client_stub(
     context: &Context,
     app_config: Arc<Configuration>,
 ) -> (impl Future<Output = ()>, BackupSave<BackupGrpcClient>) {
-    let config_path = std::path::Path::new("./data");
-
-    let config = ClientConfig {
-        hostname: "localhost".to_string(),
-        password: "password".to_string(),
-        bind: "localhost".to_string(),
-        secret: "secret".to_string(),
-        acl: false,
-        xattr: false,
-        resolution_mode: ResolutionMode::default(),
-        mdns_interfaces: None,
-        server: None,
-        disable_restauration: false,
-        backup_timeout: 1000,
-        max_backup_seconds: 1000,
-        log_directory: Some(PathBuf::from("./data")),
-        allowed_paths: vec![PathBuf::from("./data/server")],
-        snapshot: false,
-    };
-
-    let woodstock_client = WoodstockClient::new(config_path, &config).unwrap();
-
-    let (client, server) = tokio::io::duplex(1024);
-
-    let serve_future = async {
-        let result = Server::builder()
-            .add_service(WoodstockClientServiceServer::new(woodstock_client))
-            .serve_with_incoming(tokio_stream::once(Ok::<_, std::io::Error>(server)))
-            .await;
-
-        assert!(result.is_ok());
-    };
-
-    // Connect to the server over a Unix socket
-    // The URL will be ignored.
-    let mut client = Some(client);
-    let channel = Endpoint::try_from("http://any.url")
-        .unwrap()
-        .connect_with_connector(service_fn(move |_: Uri| {
-            let client = client.take();
-
-            async move {
-                if let Some(client) = client {
-                    Ok(TokioIo::new(client))
-                } else {
-                    Err(std::io::Error::new(
-                        std::io::ErrorKind::Other,
-                        "Client already taken",
-                    ))
-                }
-            }
-        }))
-        .await
-        .unwrap();
+    let (serve_future, client) = common::agent_stub(PathBuf::from("./data/server")).await;
 
     let backups = Arc::new(Backups::new(app_config.clone()));
-    let client = WoodstockClientServiceClient::new(channel);
-    let client = BackupGrpcClient::with_client("localhost", "127.0.0.1", client, config_path);
     let backup_id = uuid::Uuid::now_v7();
     let client = BackupSave::new(
         client,
@@ -160,7 +89,7 @@ async fn test_server_backup() {
     let current_path = std::env::current_dir().unwrap();
     let share_path = current_path.to_str().unwrap().to_string();
 
-    let context = create_context();
+    let context = common::context();
     let config = Arc::new(create_config());
     let (serve_future, client) = server_and_client_stub(&context, config).await;
 

@@ -952,6 +952,11 @@ impl<Clt: Client> BackupSave<Clt> {
     ) -> Result<()> {
         info!("Backup share {:?}", share_path);
 
+        // A share without a previous backup joins the list when its transfer starts.
+        self.backups
+            .ensure_backup_share(&self.hostname, self.backup_id, share_path)
+            .await?;
+
         let mut error_count = 0;
         let mut abort: Option<eyre::Report> = None;
 
@@ -1437,7 +1442,7 @@ impl<Clt: Client> BackupSave<Clt> {
         // This avoids repair() having to read individual .info files from the pool
         // (which are small, randomly spread, and catastrophically slow on HDDs).
         // Each entry is applied with ref_count=0: only the size metadata is seeded;
-        // the actual ref_count is incremented by the compact callback below.
+        // `count_references` counts the references from the compacted manifests.
         {
             let sizes_stream = manifest.journal_refcnt_sizes_stream();
             pin_mut!(sizes_stream);
@@ -1454,19 +1459,6 @@ impl<Clt: Client> BackupSave<Clt> {
                     progression.file_count += 1;
                     progression.file_size += manifest.size();
                     progression.compressed_file_size += manifest.compressed_size();
-
-                    let mut refcnt = self.refcnt.lock().await;
-                    for sha256 in &manifest.chunks {
-                        refcnt.apply(
-                            &PoolRefCount {
-                                sha256: sha256.clone(),
-                                ref_count: 1,
-                                size: 0,
-                                compressed_size: 0,
-                            },
-                            &crate::pool::RefcntApplySens::Increase,
-                        );
-                    }
 
                     Some(manifest)
                 },
@@ -1508,9 +1500,10 @@ impl<Clt: Client> BackupSave<Clt> {
 
     /// Counts the references for the backup process.
     ///
-    /// This operation is idempotent: it can be safely called multiple times.
-    /// The refcnt.repair() call recalculates all chunk references from scratch,
-    /// so re-running this function will produce the same result.
+    /// The references of the backup are recounted from the manifests of the shares it lists,
+    /// so shares that were never transferred are counted too, and nothing depends on what
+    /// `compact` left in memory before a restart. Calling it again rewrites the same backup
+    /// `REFCNT`; the host `REFCNT` is increased on every call.
     ///
     /// # Returns
     ///
@@ -1524,6 +1517,15 @@ impl<Clt: Client> BackupSave<Clt> {
         info!("Count references");
 
         let mut refcnt = self.refcnt.lock().await;
+        let mut recounted = Refcnt::new_backup_refcnt_from_manifest(
+            &self.hostname,
+            self.backup_id,
+            self.config.clone(),
+        )
+        .await?;
+        recounted.fill_missing_sizes(&refcnt);
+        *refcnt = recounted;
+
         refcnt
             .repair(&self.config.path.pool_path, self.algorithm)
             .await?;

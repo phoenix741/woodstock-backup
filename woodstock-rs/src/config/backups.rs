@@ -48,7 +48,7 @@ use std::{
     path::PathBuf,
     sync::Arc,
 };
-use tokio::fs::{copy, create_dir_all, read_to_string, remove_dir_all, rename};
+use tokio::fs::{copy, create_dir_all, read_to_string, remove_dir_all};
 use tokio::sync::Mutex;
 use tracing::error;
 use uuid::Uuid;
@@ -57,6 +57,7 @@ use crate::{
     manifest::Manifest,
     utils::{
         cache::{cache_invalidate, cache_wrap},
+        files::write_file_atomically,
         lock_redis::{FileLockOperation, LockOperation, PoolLockRedis},
         path::mangle,
     },
@@ -383,9 +384,38 @@ impl Backups {
         })?;
 
         let share_file = self.get_share_file(hostname, backup_id);
-        tokio::fs::write(&share_file, shares).await?;
+        // Atomic: the references of the backup are counted from this list.
+        write_file_atomically(&share_file, shares).await?;
 
         Ok(())
+    }
+
+    /// Lists `share_path` among the shares of a backup, keeping its record if it already has one.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the share file cannot be written.
+    pub async fn ensure_backup_share(
+        &self,
+        hostname: &str,
+        backup_id: Uuid,
+        share_path: &str,
+    ) -> Result<()> {
+        let records = self.get_backup_share_records(hostname, backup_id).await;
+        if records.iter().any(|record| record.path == share_path) {
+            return Ok(());
+        }
+
+        self.add_backup_share_record(
+            hostname,
+            backup_id,
+            ShareRecord {
+                path: share_path.to_string(),
+                snapshot_method: ShareSnapshotMethod::None,
+                snapshot_failure_reason: None,
+            },
+        )
+        .await
     }
 
     #[must_use]
@@ -445,6 +475,9 @@ impl Backups {
                 // Copy only if exist
                 if manifest.manifest_path.exists() {
                     copy(&manifest.manifest_path, &destination_manifest.manifest_path).await?;
+                    // A cloned share belongs to this backup even if it is never transferred.
+                    self.ensure_backup_share(hostname, destination_id, share)
+                        .await?;
                 }
             }
 
@@ -616,13 +649,8 @@ impl Backups {
             create_dir_all(host_dir).await?;
         }
 
-        // Write-temp-then-rename instead of a direct write: `tokio::fs::write` is
-        // open+truncate+write, not crash-safe — a kill mid-write leaves `backup.yml`
-        // truncated/corrupt. `rename` within the same directory is atomic, so a crash
-        // here either leaves the old file untouched or the new one fully in place.
-        let tmp_file = backup_file.with_extension("yml.tmp");
-        tokio::fs::write(&tmp_file, content).await?;
-        rename(&tmp_file, &backup_file).await?;
+        // A kill in the middle of a plain write would leave `backup.yml` truncated.
+        write_file_atomically(&backup_file, content).await?;
 
         Ok(())
     }

@@ -734,16 +734,31 @@ impl<Clt: Client> SaveBackupMachine<Clt> {
         self.client.recover_progression(share).await
     }
 
-    /// Recovers in-memory progression stats for all shares in the operation.
+    /// Shares to finalize: those the backup lists, even if the configuration has dropped them
+    /// since, then the configured ones it does not list.
+    async fn shares_to_finalize(&self, operation: Option<&BackupOperation>) -> Vec<String> {
+        let mut shares = self
+            .backups
+            .get_backup_share_paths(&self.hostname, self.backup_id)
+            .await;
+
+        for share in operation.iter().flat_map(|operation| &operation.shares) {
+            if !shares.contains(&share.name) {
+                shares.push(share.name.clone());
+            }
+        }
+
+        shares
+    }
+
+    /// Recovers in-memory progression stats for all shares to finalize.
     ///
     /// # Errors
     ///
     /// Returns an error if recovering a share fails.
     async fn recover_progression(&self, operation: Option<&BackupOperation>) -> Result<()> {
-        if let Some(ref operation) = operation {
-            for share in &operation.shares {
-                self.recover_progression_for_share(&share.name).await?;
-            }
+        for share in self.shares_to_finalize(operation).await {
+            self.recover_progression_for_share(&share).await?;
         }
         Ok(())
     }
@@ -800,10 +815,8 @@ impl<Clt: Client> SaveBackupMachine<Clt> {
     ///
     /// Returns an error if the compaction fails.
     async fn compact_backup(&self, operation: Option<&BackupOperation>) -> Result<()> {
-        if let Some(ref operation) = operation {
-            for share in &operation.shares {
-                self.compact_backup_for_share(&share.name).await?;
-            }
+        for share in self.shares_to_finalize(operation).await {
+            self.compact_backup_for_share(&share).await?;
         }
         Ok(())
     }
