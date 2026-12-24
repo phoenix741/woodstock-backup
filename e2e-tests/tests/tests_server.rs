@@ -17,13 +17,6 @@ use woodstock::{
     ChunkAlgorithm, Share,
 };
 
-fn create_context() -> Context {
-    Context {
-        source: woodstock::EventSource::Cli,
-        username: None,
-    }
-}
-
 fn create_config() -> Configuration {
     Configuration {
         redis: common::redis_configuration(),
@@ -96,7 +89,7 @@ async fn test_server_backup() {
     let current_path = std::env::current_dir().unwrap();
     let share_path = current_path.to_str().unwrap().to_string();
 
-    let context = create_context();
+    let context = common::context();
     let config = Arc::new(create_config());
     let (serve_future, client) = server_and_client_stub(&context, config).await;
 

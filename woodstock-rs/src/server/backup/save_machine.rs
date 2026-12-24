@@ -751,7 +751,7 @@ impl<Clt: Client> SaveBackupMachine<Clt> {
         shares
     }
 
-    /// Recovers in-memory progression stats for all shares in the operation.
+    /// Recovers in-memory progression stats for all shares to finalize.
     ///
     /// # Errors
     ///

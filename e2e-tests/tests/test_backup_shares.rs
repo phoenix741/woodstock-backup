@@ -7,8 +7,8 @@ use std::{path::Path, sync::Arc};
 use uuid::Uuid;
 use woodstock::{
     config::{
-        BackupStatus, Backups, Configuration, ConfigurationPath, Context, Hosts,
-        OptionalConfigurationPath, Scheduler,
+        BackupStatus, Backups, Configuration, ConfigurationPath, Hosts, OptionalConfigurationPath,
+        Scheduler,
     },
     pool::Refcnt,
     server::{
@@ -16,7 +16,7 @@ use woodstock::{
         client::grpc::BackupGrpcClient,
     },
     utils::compression::CompressionFormat,
-    ChunkAlgorithm, EventSource, Share,
+    ChunkAlgorithm, Share,
 };
 
 /// A backup server and the directory of one share, both thrown away with the test.
@@ -70,7 +70,7 @@ impl Fixture {
             id,
             0,
             previous,
-            &context(),
+            &common::context(),
             self.config.clone(),
             self.backups.clone(),
             tokio_util::sync::CancellationToken::new(),
@@ -78,7 +78,7 @@ impl Fixture {
     }
 
     /// Runs a backup of `shares` to completion.
-    async fn full_backup(&self, shares: &[&str]) -> Uuid {
+    async fn completed_backup(&self, shares: &[&str]) -> Uuid {
         let id = Uuid::now_v7();
         let client = self.client(id, None).await;
         client.authenticate("password").await.unwrap();
@@ -122,7 +122,7 @@ impl Fixture {
             id,
             0,
             None,
-            &context(),
+            &common::context(),
             None,
             self.config.clone(),
             self.backups.clone(),
@@ -134,6 +134,27 @@ impl Fixture {
         .execute()
         .await
         .unwrap();
+    }
+
+    /// Removes the chunk metadata of the pool: sizes can then only come from the backups.
+    fn remove_chunk_information(&self) {
+        let mut directories = vec![self.config.path.pool_path.clone()];
+        let mut removed = 0;
+        while let Some(directory) = directories.pop() {
+            for entry in std::fs::read_dir(directory).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    directories.push(path);
+                } else if path
+                    .extension()
+                    .is_some_and(|extension| extension == "info")
+                {
+                    std::fs::remove_file(path).unwrap();
+                    removed += 1;
+                }
+            }
+        }
+        assert!(removed > 0, "no chunk information found in the pool");
     }
 
     async fn listed_shares(&self, id: Uuid) -> Vec<String> {
@@ -164,13 +185,6 @@ impl Fixture {
     }
 }
 
-fn context() -> Context {
-    Context {
-        source: EventSource::Cli,
-        username: None,
-    }
-}
-
 async fn transfer(client: &BackupSave<BackupGrpcClient>, share_path: &str) {
     let share = Share {
         includes: vec![],
@@ -186,7 +200,8 @@ async fn backup_aborted_before_a_transfer_keeps_the_share_and_its_references() {
     let fixture = Fixture::new();
     let (first_share, second_share) = (fixture.share("a"), fixture.share("b"));
     let shares = [first_share.as_str(), second_share.as_str()];
-    let first = fixture.full_backup(&shares).await;
+    let first = fixture.completed_backup(&shares).await;
+    fixture.remove_chunk_information();
 
     let aborted = Uuid::now_v7();
     let client = fixture.client(aborted, Some(first)).await;
@@ -225,7 +240,7 @@ async fn count_after_a_restart_between_compact_and_count_is_complete_and_repeata
 }
 
 #[tokio::test]
-async fn share_never_transferred_and_without_a_base_is_not_listed() {
+async fn share_never_transferred_and_without_a_previous_backup_is_not_listed() {
     let fixture = Fixture::new();
     let share = fixture.share("a");
 

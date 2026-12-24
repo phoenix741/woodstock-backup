@@ -50,7 +50,7 @@ pub async fn agent_stub(allowed_path: PathBuf) -> (impl Future<Output = ()>, Bac
         assert!(result.is_ok());
     };
 
-    // Connect to the server over a Unix socket
+    // Connect to the agent through the in-memory duplex stream
     // The URL will be ignored.
     let mut client = Some(client);
     let channel = Endpoint::try_from("http://any.url")
@@ -84,5 +84,13 @@ pub fn redis_configuration() -> woodstock::config::RedisConfiguration {
     woodstock::config::RedisConfiguration {
         host: redis_host,
         port: 6379,
+    }
+}
+
+/// Context of a backup launched from the command line.
+pub fn context() -> woodstock::config::Context {
+    woodstock::config::Context {
+        source: woodstock::EventSource::Cli,
+        username: None,
     }
 }

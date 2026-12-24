@@ -383,7 +383,10 @@ impl Backups {
         })?;
 
         let share_file = self.get_share_file(hostname, backup_id);
-        tokio::fs::write(&share_file, shares).await?;
+        // Replaced atomically: the references of the backup are counted from this list.
+        let temporary_file = share_file.with_extension("yml.new");
+        tokio::fs::write(&temporary_file, shares).await?;
+        tokio::fs::rename(&temporary_file, &share_file).await?;
 
         Ok(())
     }
@@ -473,6 +476,9 @@ impl Backups {
                 // Copy only if exist
                 if manifest.manifest_path.exists() {
                     copy(&manifest.manifest_path, &destination_manifest.manifest_path).await?;
+                    // A cloned share belongs to this backup even if it is never transferred.
+                    self.ensure_backup_share(hostname, destination_id, share)
+                        .await?;
                 }
             }
 

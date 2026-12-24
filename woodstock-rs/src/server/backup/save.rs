@@ -395,18 +395,6 @@ impl<Clt: Client> BackupSave<Clt> {
             .clone_backup(&self.hostname, previous_backup, self.backup_id, shares)
             .await?;
 
-        // A cloned share belongs to this backup even if it is never transferred: list it now.
-        for share in shares {
-            let manifest = self
-                .backups
-                .get_manifest(&self.hostname, self.backup_id, share);
-            if manifest.manifest_path.exists() {
-                self.backups
-                    .ensure_backup_share(&self.hostname, self.backup_id, share)
-                    .await?;
-            }
-        }
-
         // Load Reference count
         self.refcnt.lock().await.load_refcnt(true).await;
 
