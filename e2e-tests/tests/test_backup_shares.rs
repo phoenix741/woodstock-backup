@@ -278,3 +278,23 @@ async fn resume_counts_a_share_removed_from_the_configuration_and_ignores_an_add
     assert_eq!(fixture.listed_shares(id).await, [kept, removed]);
     assert_eq!(fixture.counted(id).await, (2, 2));
 }
+
+#[tokio::test]
+async fn every_file_referencing_a_chunk_is_counted_in_the_backup_and_in_the_host() {
+    let fixture = Fixture::new();
+    let share = fixture.share("a");
+    std::fs::copy(
+        Path::new(&share).join("file.txt"),
+        Path::new(&share).join("copy.txt"),
+    )
+    .unwrap();
+
+    let id = fixture.completed_backup(&[&share]).await;
+
+    assert_eq!(fixture.counted(id).await, (1, 2));
+    let host = Refcnt::load_refcnt_from_path(&fixture.backups.get_host_path("localhost"))
+        .await
+        .unwrap();
+    let references: Vec<_> = host.list_refcnt().map(|chunk| chunk.ref_count).collect();
+    assert_eq!(references, [2]);
+}

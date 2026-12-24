@@ -48,7 +48,7 @@ use std::{
     path::PathBuf,
     sync::Arc,
 };
-use tokio::fs::{copy, create_dir_all, read_to_string, remove_dir_all, rename};
+use tokio::fs::{copy, create_dir_all, read_to_string, remove_dir_all};
 use tokio::sync::Mutex;
 use tracing::error;
 use uuid::Uuid;
@@ -57,6 +57,7 @@ use crate::{
     manifest::Manifest,
     utils::{
         cache::{cache_invalidate, cache_wrap},
+        files::write_file_atomically,
         lock_redis::{FileLockOperation, LockOperation, PoolLockRedis},
         path::mangle,
     },
@@ -383,10 +384,8 @@ impl Backups {
         })?;
 
         let share_file = self.get_share_file(hostname, backup_id);
-        // Replaced atomically: the references of the backup are counted from this list.
-        let temporary_file = share_file.with_extension("yml.new");
-        tokio::fs::write(&temporary_file, shares).await?;
-        tokio::fs::rename(&temporary_file, &share_file).await?;
+        // Atomic: the references of the backup are counted from this list.
+        write_file_atomically(&share_file, shares).await?;
 
         Ok(())
     }
@@ -650,13 +649,8 @@ impl Backups {
             create_dir_all(host_dir).await?;
         }
 
-        // Write-temp-then-rename instead of a direct write: `tokio::fs::write` is
-        // open+truncate+write, not crash-safe — a kill mid-write leaves `backup.yml`
-        // truncated/corrupt. `rename` within the same directory is atomic, so a crash
-        // here either leaves the old file untouched or the new one fully in place.
-        let tmp_file = backup_file.with_extension("yml.tmp");
-        tokio::fs::write(&tmp_file, content).await?;
-        rename(&tmp_file, &backup_file).await?;
+        // A kill in the middle of a plain write would leave `backup.yml` truncated.
+        write_file_atomically(&backup_file, content).await?;
 
         Ok(())
     }

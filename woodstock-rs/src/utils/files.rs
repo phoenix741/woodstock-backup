@@ -49,6 +49,21 @@ pub fn open_for_write_retrying_on_eacces(path: &Path) -> io::Result<File> {
     }
 }
 
+/// Replaces the content of `path` without ever exposing a partial file: the content is written
+/// next to it, in `<path>.tmp`, then renamed over it.
+///
+/// Concurrent writers of the same `path` must be serialized by the caller.
+///
+/// # Errors
+/// Returns an error if the temporary file cannot be written or renamed.
+pub async fn write_file_atomically(path: &Path, content: impl AsRef<[u8]>) -> io::Result<()> {
+    let mut temporary_path = path.as_os_str().to_owned();
+    temporary_path.push(".tmp");
+
+    tokio::fs::write(&temporary_path, content).await?;
+    tokio::fs::rename(&temporary_path, path).await
+}
+
 /// Copy a file from the source directory to the destination directory.
 /// The file is copied atomically using reflink if supported, otherwise it falls back to a standard copy.
 ///
