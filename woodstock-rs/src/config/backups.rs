@@ -388,6 +388,34 @@ impl Backups {
         Ok(())
     }
 
+    /// Lists `share_path` among the shares of a backup, keeping its record if it already has one.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the share file cannot be written.
+    pub async fn ensure_backup_share(
+        &self,
+        hostname: &str,
+        backup_id: Uuid,
+        share_path: &str,
+    ) -> Result<()> {
+        let records = self.get_backup_share_records(hostname, backup_id).await;
+        if records.iter().any(|record| record.path == share_path) {
+            return Ok(());
+        }
+
+        self.add_backup_share_record(
+            hostname,
+            backup_id,
+            ShareRecord {
+                path: share_path.to_string(),
+                snapshot_method: ShareSnapshotMethod::None,
+                snapshot_failure_reason: None,
+            },
+        )
+        .await
+    }
+
     #[must_use]
     pub fn get_backup_file(&self, hostname: &str) -> PathBuf {
         self.config

@@ -143,6 +143,22 @@ impl Refcnt {
         Ok(refcnt)
     }
 
+    /// Copies the chunk sizes known by `source` into the entries that lack them. Entries and
+    /// reference counts are left unchanged.
+    pub fn fill_missing_sizes(&mut self, source: &Refcnt) {
+        for (hash, chunk) in &mut self.index {
+            let Some(known) = source.index.get(hash) else {
+                continue;
+            };
+            if chunk.size == 0 {
+                chunk.size = known.size;
+            }
+            if chunk.compressed_size == 0 {
+                chunk.compressed_size = known.compressed_size;
+            }
+        }
+    }
+
     /// Lists all reference counts in the pool.
     ///
     /// # Returns
