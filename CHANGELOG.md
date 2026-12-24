@@ -1,3 +1,36 @@
+# [2.1.0-alpha.22](https://gogs.shadoware.org/ShadowareOrg/woodstock-backup/compare/v2.1.0-alpha.21...v2.1.0-alpha.22) (2026-12-24)
+
+
+### Bug Fixes
+
+* **api:** 🐛 rename instead of dropping the names Windows reads differently ([4378c39](https://gogs.shadoware.org/ShadowareOrg/woodstock-backup/commit/4378c39ad7bed616f6d237d2d4a3f969c08ed9a7))
+* **api:** 🔒 check the file names of the downloaded ZIP ([6766120](https://gogs.shadoware.org/ShadowareOrg/woodstock-backup/commit/6766120831b6b1a0e18041bb0e0844756def111a))
+* **archiving:** 🐛 fail the host when a manifest cannot be read ([02823c1](https://gogs.shadoware.org/ShadowareOrg/woodstock-backup/commit/02823c131f1a8eb12efa985052560950a2a439ca)), closes [#136](https://gogs.shadoware.org/ShadowareOrg/woodstock-backup/issues/136)
+* **archiving:** 🐛 keep track of what a failed change leaves on the disk ([b2f1569](https://gogs.shadoware.org/ShadowareOrg/woodstock-backup/commit/b2f1569e60180221e0cb5e5095dbe794c91caf82)), closes [#137](https://gogs.shadoware.org/ShadowareOrg/woodstock-backup/issues/137)
+* **archiving:** 🐛 leave the files of a deeper share alone ([eef8fb2](https://gogs.shadoware.org/ShadowareOrg/woodstock-backup/commit/eef8fb279d7e8777ea948568a9fb723728cedb12)), closes [#137](https://gogs.shadoware.org/ShadowareOrg/woodstock-backup/issues/137)
+* **archiving:** 🐛 leave what is below a nested share to that share ([2708de8](https://gogs.shadoware.org/ShadowareOrg/woodstock-backup/commit/2708de83d63395abb73560493c7eacf9ebf7fc38)), closes [#137](https://gogs.shadoware.org/ShadowareOrg/woodstock-backup/issues/137)
+* **archiving:** 🐛 treat a path deleted meanwhile as removed ([e3aef3e](https://gogs.shadoware.org/ShadowareOrg/woodstock-backup/commit/e3aef3ecc76c69b30ad342a40704cd2a7fbda66f)), closes [#123](https://gogs.shadoware.org/ShadowareOrg/woodstock-backup/issues/123)
+* **archiving:** 🔒 keep a dir archive inside its destination and repair it ([5e3a4bb](https://gogs.shadoware.org/ShadowareOrg/woodstock-backup/commit/5e3a4bbffe973780f5249457935aaf657b962765)), closes [#137](https://gogs.shadoware.org/ShadowareOrg/woodstock-backup/issues/137)
+* **archiving:** 🔒 leave the unsafe paths out of the tar archives ([fc79982](https://gogs.shadoware.org/ShadowareOrg/woodstock-backup/commit/fc7998223d5cd079886a2609095c7ba10c2a5bbc)), closes [#137](https://gogs.shadoware.org/ShadowareOrg/woodstock-backup/issues/137)
+* **archiving:** 🔒 never write one host twice at once in a destination ([2ef7414](https://gogs.shadoware.org/ShadowareOrg/woodstock-backup/commit/2ef7414b9e7b5253cdf788f538ca11b7773bf621)), closes [#123](https://gogs.shadoware.org/ShadowareOrg/woodstock-backup/issues/123)
+* **front:** 🐛 show why an archive run was refused ([c596f97](https://gogs.shadoware.org/ShadowareOrg/woodstock-backup/commit/c596f970409eec3fb37c8c311f308b2354f8e523)), closes [#123](https://gogs.shadoware.org/ShadowareOrg/woodstock-backup/issues/123)
+* **jobs:** 🐛 make the problems of a running job readable at once ([5ad7c2e](https://gogs.shadoware.org/ShadowareOrg/woodstock-backup/commit/5ad7c2e3b7d50b4261dfe9c4926e03689766be5b)), closes [#136](https://gogs.shadoware.org/ShadowareOrg/woodstock-backup/issues/136)
+* **lock:** 🐛 stop the holder of a lock without heartbeat ([f1f5c6e](https://gogs.shadoware.org/ShadowareOrg/woodstock-backup/commit/f1f5c6e4442740605ed378123116dfd1fb587db6)), closes [#123](https://gogs.shadoware.org/ShadowareOrg/woodstock-backup/issues/123)
+* **manifest:** 🐛 report changes of type, link target and permissions ([e8c2ce7](https://gogs.shadoware.org/ShadowareOrg/woodstock-backup/commit/e8c2ce7540dcfbf80d71338fda0ad9ce364b1e30)), closes [#137](https://gogs.shadoware.org/ShadowareOrg/woodstock-backup/issues/137)
+* **restore:** 🔒 compare the Windows names one letter at a time ([67564dc](https://gogs.shadoware.org/ShadowareOrg/woodstock-backup/commit/67564dce7bce99cdc6f9a7425e49ef837c16ce11)), closes [#137](https://gogs.shadoware.org/ShadowareOrg/woodstock-backup/issues/137)
+* **restore:** 🔒 do not restore out of the destination ([558a65a](https://gogs.shadoware.org/ShadowareOrg/woodstock-backup/commit/558a65a464a073930000a5ddf5c2e50f14fc5790)), closes [#137](https://gogs.shadoware.org/ShadowareOrg/woodstock-backup/issues/137)
+* **scheduler:** 🐛 enqueue a due archive profile only once ([494f9f0](https://gogs.shadoware.org/ShadowareOrg/woodstock-backup/commit/494f9f0b0f6f5578884fb92c3ecf1540fcd415d5)), closes [#123](https://gogs.shadoware.org/ShadowareOrg/woodstock-backup/issues/123)
+* **server:** 🐛 sign certificates with a PKI created by the NestJS server ([1df7183](https://gogs.shadoware.org/ShadowareOrg/woodstock-backup/commit/1df718316205aef474a6f03bfbb8eb3b04f89ad5)), closes [PKCS#1](https://gogs.shadoware.org/PKCS/issues/1) [PKCS#8](https://gogs.shadoware.org/PKCS/issues/8) [#143](https://gogs.shadoware.org/ShadowareOrg/woodstock-backup/issues/143)
+* **server:** 🔒 never quote a CA key in its parsing error ([9bfaecd](https://gogs.shadoware.org/ShadowareOrg/woodstock-backup/commit/9bfaecd6b6324c9f0a55eca8b01afecdb6961733))
+
+
+### Features
+
+* **api:** ✨ expose the archive failures and the id of the job ([0652b0a](https://gogs.shadoware.org/ShadowareOrg/woodstock-backup/commit/0652b0a2d0ca172c095e5815c44c2a3f75270dd0)), closes [#136](https://gogs.shadoware.org/ShadowareOrg/woodstock-backup/issues/136)
+* **api:** ✨ give access to the logs of the archive jobs ([14e396b](https://gogs.shadoware.org/ShadowareOrg/woodstock-backup/commit/14e396bf21026bb96ab7371ada948ced6c3edc69)), closes [#136](https://gogs.shadoware.org/ShadowareOrg/woodstock-backup/issues/136)
+* **archiving:** ✨ record why the archive of a host failed ([3af950d](https://gogs.shadoware.org/ShadowareOrg/woodstock-backup/commit/3af950d660293a816c9ea3e0d5beb79f829706da)), closes [#136](https://gogs.shadoware.org/ShadowareOrg/woodstock-backup/issues/136)
+* **front:** ✨ show the cause of the archive failures and the log ([d48be43](https://gogs.shadoware.org/ShadowareOrg/woodstock-backup/commit/d48be43a385586abaf4a5e1d0acac6b6e477e3fd)), closes [#136](https://gogs.shadoware.org/ShadowareOrg/woodstock-backup/issues/136)
+
 # [2.1.0-alpha.21](https://gogs.shadoware.org/ShadowareOrg/woodstock-backup/compare/v2.1.0-alpha.20...v2.1.0-alpha.21) (2026-12-21)
 
 

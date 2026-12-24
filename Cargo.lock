@@ -1702,7 +1702,7 @@ checksum = "d0881ea181b1df73ff77ffaaf9c7544ecc11e82fba9b5f27b262a3c73a332555"
 
 [[package]]
 name = "e2e-tests"
-version = "2.1.0-alpha.21"
+version = "2.1.0-alpha.22"
 dependencies = [
  "chrono",
  "eyre",
@@ -6847,7 +6847,7 @@ dependencies = [
 
 [[package]]
 name = "woodstock-cli-rs"
-version = "2.1.0-alpha.21"
+version = "2.1.0-alpha.22"
 dependencies = [
  "async-compression",
  "async-stream",
@@ -6879,7 +6879,7 @@ dependencies = [
 
 [[package]]
 name = "woodstock-client-rs"
-version = "2.1.0-alpha.21"
+version = "2.1.0-alpha.22"
 dependencies = [
  "async-stream",
  "chrono",
@@ -6925,7 +6925,7 @@ dependencies = [
 
 [[package]]
 name = "woodstock-rs"
-version = "2.1.0-alpha.21"
+version = "2.1.0-alpha.22"
 dependencies = [
  "acl-sys",
  "async-compression",
@@ -6988,7 +6988,7 @@ dependencies = [
 
 [[package]]
 name = "woodstock-server-rs"
-version = "2.1.0-alpha.21"
+version = "2.1.0-alpha.22"
 dependencies = [
  "apalis",
  "apalis-redis",
@@ -7051,7 +7051,7 @@ checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
 
 [[package]]
 name = "ws_backuppc_importer"
-version = "2.1.0-alpha.21"
+version = "2.1.0-alpha.22"
 dependencies = [
  "async-stream",
  "backuppc_pool_reader",
